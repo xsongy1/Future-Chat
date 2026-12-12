@@ -3,7 +3,7 @@
  *
  * 这个用例真的把 createSSEStreamWithTools 跑完 5 轮：
  * 每一轮上游都返回「一段正文 + 一个 tool_call」，所以循环是因为
- * `while (round < MAX_TOOL_ROUNDS)` 条件失败而退出的 —— 没有"最后一轮无工具调用"的收尾路径。
+ * 达到轮次上限后应直接收尾。
  *
  * 修复前：finalAnswerContent 只在"无工具调用"分支赋值 → 运行时是 ''
  *        → persistMessage 收到 answerContent: '' （前端已显示最后一轮正文，刷新后消失）
@@ -12,7 +12,7 @@
  * 外部依赖（上游 HTTP / 数据库 / 工具实现）全部 mock，只验证本模块的编排与落库内容。
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest'
 
 const h = vi.hoisted(() => ({
   /** 每次 createChatCompletion 返回的下一个 reader（含第 1 轮之后发起的每一轮） */
@@ -56,7 +56,9 @@ vi.mock('@/server/services/tools', () => ({
 }))
 
 vi.mock('@/server/services/tools/image-generation', () => ({
-  executeImageGeneration: vi.fn(async () => ({ url: 'https://example.com/x.png' })),
+  executeImageGeneration: vi.fn(async () => ({
+    url: 'https://example.com/x.png',
+  })),
 }))
 
 import { createSSEStreamWithTools } from '@/server/services/chat/stream.handler'
@@ -64,9 +66,12 @@ import { createSSEStreamWithTools } from '@/server/services/chat/stream.handler'
 const encoder = new TextEncoder()
 
 /** 把若干"OpenAI 兼容流式 chunk"拼成一个上游流 */
-function makeUpstreamStream(chunks: unknown[]): ReadableStreamDefaultReader<Uint8Array> {
+function makeUpstreamStream(
+  chunks: unknown[]
+): ReadableStreamDefaultReader<Uint8Array> {
   const payload =
-    chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n'
+    chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') +
+    'data: [DONE]\n\n'
   const bytes = encoder.encode(payload)
   let sent = false
   return {
@@ -88,7 +93,11 @@ function makeRoundChunks(round: number) {
         {
           delta: {
             tool_calls: [
-              { index: 0, id: `call_${round}`, function: { name: 'web_search', arguments: '{"que' } },
+              {
+                index: 0,
+                id: `call_${round}`,
+                function: { name: 'web_search', arguments: '{"que' },
+              },
             ],
           },
         },
@@ -96,10 +105,17 @@ function makeRoundChunks(round: number) {
     },
     {
       choices: [
-        { delta: { tool_calls: [{ index: 0, function: { arguments: 'ry":"x"}' } }] } },
+        {
+          delta: {
+            tool_calls: [{ index: 0, function: { arguments: 'ry":"x"}' } }],
+          },
+        },
       ],
     },
-    { choices: [{ delta: {} }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } },
+    {
+      choices: [{ delta: {} }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    },
   ]
 }
 
@@ -155,63 +171,94 @@ async function drain(stream: ReadableStream): Promise<string[]> {
   return events
 }
 
-describe('createSSEStreamWithTools：轮次跑满上限时的持久化内容', () => {
-  beforeEach(() => {
-    h.readerIndex = 0
-    h.messageCounts.length = 0
-    h.persistMessage.mockClear()
-    h.processImageResults.mockClear()
-    h.executeByName.mockClear()
-    // 第 1 轮的流由用例显式传入，这里准备的是"第 2~5 轮"各发起一次请求所需的流。
-    // 第 5 轮循环体末尾还会再发一次请求（代码里那次请求的 reader 未被消费），所以多给一个兜底。
-    h.readers = [2, 3, 4, 5, 6].map((r) => makeUpstreamStream(makeRoundChunks(r)))
-  })
+describe.each(['pi', 'legacy'])(
+  '%s createSSEStreamWithTools：轮次跑满上限时的持久化内容',
+  (runtime) => {
+    afterEach(() => {
+      vi.unstubAllEnvs()
+    })
+    beforeEach(() => {
+      vi.stubEnv('CHAT_RUNTIME', runtime)
+      h.readerIndex = 0
+      h.messageCounts.length = 0
+      h.persistMessage.mockClear()
+      h.processImageResults.mockClear()
+      h.executeByName.mockClear()
+      // 第 1 轮的流由用例显式传入，这里准备的是"第 2~5 轮"各发起一次请求所需的流。
+      h.readers = [2, 3, 4, 5].map((r) =>
+        makeUpstreamStream(makeRoundChunks(r))
+      )
+    })
 
-  it('5 轮全部带工具调用时，落库正文是最后一轮的正文明文（不是空字符串）', async () => {
-    const stream = createSSEStreamWithTools(
-      makeUpstreamStream(makeRoundChunks(1)) as unknown as ReadableStreamDefaultReader<Uint8Array>,
-      makeContext() as never
-    )
+    it('无工具时单轮结束，不发起额外请求', async () => {
+      const stream = createSSEStreamWithTools(
+        makeUpstreamStream([
+          { choices: [{ delta: { content: '你好' } }] },
+        ]) as unknown as ReadableStreamDefaultReader<Uint8Array>,
+        { ...makeContext(), allowedTools: [] } as never
+      )
+      expect(await drain(stream)).toContain('complete')
+      expect(h.messageCounts).toEqual([])
+      expect(h.persistMessage).toHaveBeenCalledTimes(1)
+    })
+    it('5 轮全部带工具调用时，落库正文是最后一轮的正文明文（不是空字符串）', async () => {
+      const stream = createSSEStreamWithTools(
+        makeUpstreamStream(
+          makeRoundChunks(1)
+        ) as unknown as ReadableStreamDefaultReader<Uint8Array>,
+        makeContext() as never
+      )
 
-    const events = await drain(stream)
+      const events = await drain(stream)
 
-    // 落库只发生一次，且内容不是空的
-    expect(h.persistMessage).toHaveBeenCalledTimes(1)
-    const [, , , content] = h.persistMessage.mock.calls[0] as [string, string, string, { answerContent: string }]
-    expect(content.answerContent).toBe('第5轮正文')
+      // 落库只发生一次，且内容不是空的
+      expect(h.persistMessage).toHaveBeenCalledTimes(1)
+      const [, , , content] = h.persistMessage.mock.calls[0] as [
+        string,
+        string,
+        string,
+        { answerContent: string },
+      ]
+      expect(content.answerContent).toBe('第5轮正文')
 
-    // 工具确实被调用了 5 次（一轮一次），且参数分片被正确拼成合法 JSON
-    expect(h.executeByName).toHaveBeenCalledTimes(5)
-    expect(h.executeByName.mock.calls[0][1]).toEqual({ query: 'x' })
+      // 工具确实被调用了 5 次（一轮一次），且参数分片被正确拼成合法 JSON
+      expect(h.executeByName).toHaveBeenCalledTimes(5)
+      expect(h.executeByName.mock.calls[0][1]).toEqual({ query: 'x' })
 
-    // 第 1 轮的流由调用方传入，所以 createChatCompletion 只被调用 5 次（第 2~6 轮）。
-    // 第 6 轮那次是循环体末尾发出的请求、其 reader 未被消费 —— 见下方注释断言。
-    expect(h.messageCounts).toHaveLength(5)
-    // 每轮把「assistant(tool_calls) + 1 条 tool 结果」追加进上下文，所以消息数每轮 +2
-    expect(h.messageCounts).toEqual([3, 5, 7, 9, 11])
+      expect(h.messageCounts).toHaveLength(4)
+      // 每轮把「assistant(tool_calls) + 1 条 tool 结果」追加进上下文，所以消息数每轮 +2
+      expect(h.messageCounts).toEqual([3, 5, 7, 9])
 
-    // 客户端侧拿到了完整收尾事件
-    expect(events.filter((e) => e === 'tool_call')).toHaveLength(5)
-    expect(events.filter((e) => e === 'complete')).toHaveLength(1)
-    expect(events.at(-1)).toBe('done')
-  })
+      // 客户端侧拿到了完整收尾事件
+      expect(events.filter((e) => e === 'tool_call')).toHaveLength(5)
+      expect(events.filter((e) => e === 'complete')).toHaveLength(1)
+      expect(events.at(-1)).toBe('done')
+    })
 
-  it('对照：某一轮不再调用工具时，落库的就是那一轮正文（原有正常路径未被破坏）', async () => {
-    // 第 2 轮没有 tool_call → 循环在 round=2 就 break
-    h.readers = [
-      makeUpstreamStream([{ choices: [{ delta: { content: '最终回答' } }] }]),
-    ]
+    it('对照：某一轮不再调用工具时，落库的就是那一轮正文（原有正常路径未被破坏）', async () => {
+      // 第 2 轮没有 tool_call → 循环在 round=2 就 break
+      h.readers = [
+        makeUpstreamStream([{ choices: [{ delta: { content: '最终回答' } }] }]),
+      ]
 
-    const stream = createSSEStreamWithTools(
-      makeUpstreamStream(makeRoundChunks(1)) as unknown as ReadableStreamDefaultReader<Uint8Array>,
-      makeContext() as never
-    )
-    await drain(stream)
+      const stream = createSSEStreamWithTools(
+        makeUpstreamStream(
+          makeRoundChunks(1)
+        ) as unknown as ReadableStreamDefaultReader<Uint8Array>,
+        makeContext() as never
+      )
+      await drain(stream)
 
-    const [, , , content] = h.persistMessage.mock.calls[0] as [string, string, string, { answerContent: string }]
-    expect(content.answerContent).toBe('最终回答')
-    expect(h.executeByName).toHaveBeenCalledTimes(1)
-    // 只有第 2 轮这一次后续请求，上下文为「原始 1 条 + assistant + tool」= 3 条
-    expect(h.messageCounts).toEqual([3])
-  })
-})
+      const [, , , content] = h.persistMessage.mock.calls[0] as [
+        string,
+        string,
+        string,
+        { answerContent: string },
+      ]
+      expect(content.answerContent).toBe('最终回答')
+      expect(h.executeByName).toHaveBeenCalledTimes(1)
+      // 只有第 2 轮这一次后续请求，上下文为「原始 1 条 + assistant + tool」= 3 条
+      expect(h.messageCounts).toEqual([3])
+    })
+  }
+)

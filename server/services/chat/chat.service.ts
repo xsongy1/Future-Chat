@@ -234,36 +234,37 @@ export async function handleChatRequest(
 
   // 如果有可用工具，使用支持工具调用的流处理器
   const hasTools = enabledTools.length > 0
-  const stream = hasTools
-    ? createSSEStreamWithTools(reader, {
-        messageId,
-        conversationId: conversation.id,
-        userId,
-        sessionId,
-        apiKey,
-        model,
-        contextMessages: contextMessages as Array<{
-          role: string
-          content: string
-        }>,
-        enableThinking,
-        thinkingBudget,
-        cancelSignal: signal,
-        // 本次请求允许的工具集合：多轮循环里每轮都用它下发，并在执行前做白名单校验
-        allowedTools: enabledTools,
-        knowledgeBaseId,
-        // 用于把"估算输入 token"与上游返回的真实 prompt_tokens 对照着记一条日志：
-        // 这是验证估算器是否真的保守的唯一证据来源。
-        estimatedInputTokens: managed.metrics.estimatedInputTokens,
-      })
-    : createSSEStream(reader, {
-        messageId,
-        conversationId: conversation.id,
-        userId,
-        sessionId,
-        cancelSignal: signal,
-        estimatedInputTokens: managed.metrics.estimatedInputTokens,
-      })
+  const stream =
+    hasTools || process.env.CHAT_RUNTIME !== 'legacy'
+      ? createSSEStreamWithTools(reader, {
+          messageId,
+          conversationId: conversation.id,
+          userId,
+          sessionId,
+          apiKey,
+          model,
+          contextMessages: contextMessages as Array<{
+            role: string
+            content: string
+          }>,
+          enableThinking,
+          thinkingBudget,
+          cancelSignal: signal,
+          // 本次请求允许的工具集合：多轮循环里每轮都用它下发，并在执行前做白名单校验
+          allowedTools: enabledTools,
+          knowledgeBaseId,
+          // 用于把"估算输入 token"与上游返回的真实 prompt_tokens 对照着记一条日志：
+          // 这是验证估算器是否真的保守的唯一证据来源。
+          estimatedInputTokens: managed.metrics.estimatedInputTokens,
+        })
+      : createSSEStream(reader, {
+          messageId,
+          conversationId: conversation.id,
+          userId,
+          sessionId,
+          cancelSignal: signal,
+          estimatedInputTokens: managed.metrics.estimatedInputTokens,
+        })
 
   return {
     stream,
