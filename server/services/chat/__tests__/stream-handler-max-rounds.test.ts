@@ -262,3 +262,44 @@ describe.each(['pi', 'legacy'])(
     })
   }
 )
+
+it('Pi opens the initial stream once and signals readiness', async () => {
+  vi.stubEnv('CHAT_RUNTIME', 'pi')
+  try {
+    const ready = Promise.withResolvers<void>()
+    const context = makeContext()
+    const open = vi.fn(async () => ({
+      reader: makeUpstreamStream([
+        { choices: [{ delta: { content: 'ready' } }] },
+      ]),
+      messages: context.contextMessages,
+    }))
+    const stream = createSSEStreamWithTools(undefined, {
+      ...context,
+      open,
+      ready,
+    } as never)
+    await ready.promise
+    expect(await drain(stream)).toContain('complete')
+    expect(open).toHaveBeenCalledTimes(1)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+it('Pi propagates first request failures before SSE headers', async () => {
+  vi.stubEnv('CHAT_RUNTIME', 'pi')
+  try {
+    const ready = Promise.withResolvers<void>()
+    const stream = createSSEStreamWithTools(undefined, {
+      ...makeContext(),
+      open: async () => {
+        throw new Error('provider unavailable')
+      },
+      ready,
+    } as never)
+    await expect(ready.promise).rejects.toThrow('provider unavailable')
+    await expect(drain(stream)).rejects.toThrow('provider unavailable')
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})

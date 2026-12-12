@@ -1,0 +1,105 @@
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { initial, configSchema } from '@/shared/agents'
+import { mcpConfig, extensions } from '../extensions'
+import { fitTools } from '../model.adapter'
+import { getDefaultModel } from '@/shared/constants/models'
+import { GET, POST } from '@/app/api/agents/route'
+const db = vi.hoisted(() => ({
+  findMany: vi.fn(),
+  findFirst: vi.fn(),
+  updateMany: vi.fn(async () => ({ count: 0 })),
+  create: vi.fn(),
+}))
+vi.mock('@/server/auth/utils', () => ({
+  getCurrentUserId: async () => 'owner',
+}))
+vi.mock('@/server/db/client', () => ({
+  prisma: { agentSession: db, agentJob: db },
+}))
+const send = (data: object) =>
+  POST(
+    new Request('http://localhost/api/agents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    })
+  )
+afterEach(() => {
+  vi.unstubAllEnvs()
+  vi.clearAllMocks()
+})
+describe('workspace permissions', () => {
+  it('limits reads and writes to authenticated owner', async () => {
+    await GET()
+    expect(db.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: 'owner' } })
+    )
+    expect(
+      (
+        await send({
+          type: 'start',
+          sessionId: 'other',
+          config: initial,
+          goal: 'test',
+        })
+      ).status
+    ).toBe(404)
+    expect(db.findFirst).toHaveBeenCalledWith({
+      where: { id: 'other', userId: 'owner' },
+    })
+    expect(db.create).not.toHaveBeenCalled()
+    await send({ type: 'cancel', id: 'other' })
+    expect(db.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ session: { userId: 'owner' } }),
+      })
+    )
+  })
+  it('rejects arbitrary tools and MCP locations', async () => {
+    expect(
+      configSchema.safeParse({ ...initial, url: 'https://example.org' }).success
+    ).toBe(false)
+    expect(await extensions(initial, new AbortController().signal)).toEqual([])
+    vi.stubEnv('AGENT_MCP_URL', 'http://example.org')
+    vi.stubEnv('AGENT_MCP_READ_TOOLS', 'search')
+    expect(() => mcpConfig()).toThrow()
+  })
+  it('trims tool payloads without changing the persisted source', () => {
+    vi.stubEnv('CONTEXT_WINDOW_OVERRIDE', '5000')
+    const input = [
+      { role: 'assistant', content: null },
+      { role: 'tool', content: '测'.repeat(20000) },
+    ]
+    const fitted = fitTools(input, [], getDefaultModel().id, false)
+    expect(fitted[1].content).toContain('截断')
+    expect(input[1].content).toHaveLength(20000)
+  })
+})
+
+it('intersects the server allowlist with read-only MCP tools', async () => {
+  vi.stubEnv('AGENT_MCP_URL', 'https://tools.example.org/mcp')
+  vi.stubEnv('AGENT_MCP_READ_TOOLS', 'lookup,write')
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+  vi.spyOn(Client.prototype, 'connect').mockResolvedValue(undefined)
+  vi.spyOn(Client.prototype, 'close').mockResolvedValue(undefined)
+  vi.spyOn(Client.prototype, 'listTools').mockResolvedValue({
+    tools: ['lookup', 'write', 'other'].map((name) => ({
+      name,
+      inputSchema: { type: 'object' },
+      annotations: { readOnlyHint: name !== 'write' },
+    })),
+  })
+  vi.spyOn(Client.prototype, 'callTool').mockResolvedValue({
+    content: [{ type: 'text', text: 'value' }],
+  })
+  try {
+    const tools = await extensions(
+      { ...initial, mcp: true },
+      new AbortController().signal
+    )
+    expect(tools.map((t) => t.name)).toEqual(['mcp_lookup'])
+    expect(await tools[0].execute({})).toContain('value')
+  } finally {
+    vi.restoreAllMocks()
+  }
+})

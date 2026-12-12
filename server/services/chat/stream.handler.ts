@@ -1,3 +1,4 @@
+import type { RuntimeEvent } from '../agent/events'
 import { runChatRuntime } from '../agent/runtime'
 /**
  * SSE 流处理器
@@ -11,7 +12,7 @@ import { runChatRuntime } from '../agent/runtime'
  */
 
 import { parseSSELine, splitSSEBuffer } from '@/shared/utils/sse'
-import { createChatCompletion } from '@/server/services/ai/siliconflow'
+import { openModel, fitTools } from '../agent/model.adapter'
 import { compareEstimatedToActual } from '@/server/services/chat/context'
 import {
   toolRegistry,
@@ -30,6 +31,28 @@ import { SSEWriter } from './sse-writer'
 import { persistMessage, processImageResults } from './message-persister'
 import { pickPersistedAnswer } from './round-answer'
 
+class RuntimeWriter extends SSEWriter {
+  constructor(
+    controller: ReadableStreamDefaultController,
+    encoder: TextEncoder,
+    session: string,
+    private emit?: (event: RuntimeEvent) => void
+  ) {
+    super(controller, encoder, session)
+  }
+  override sendAnswer(content: string) {
+    this.emit?.({ type: 'text_delta', content })
+    super.sendAnswer(content)
+  }
+  override sendThinking(content: string) {
+    this.emit?.({ type: 'thinking_delta', content })
+    super.sendThinking(content)
+  }
+  override sendToolProgress(id: string, progress: number) {
+    this.emit?.({ type: 'tool_progress', id, progress })
+    super.sendToolProgress(id, progress)
+  }
+}
 export interface StreamContext {
   messageId: string
   conversationId: string
@@ -55,6 +78,13 @@ type ChatMessage = {
 export interface StreamContextWithTools extends StreamContext {
   apiKey: string
   model: string
+  open?: () => Promise<{
+    reader: ReadableStreamDefaultReader<Uint8Array>
+    messages: ChatMessage[]
+  }>
+  ready?: PromiseWithResolvers<void>
+  onEvent?: (event: RuntimeEvent) => void
+  onAnswer?: (answer: string) => void
   contextMessages: ChatMessage[]
   enableThinking: boolean
   thinkingBudget: number
@@ -271,7 +301,8 @@ async function startToolExecution(
   writer: SSEWriter,
   cancelSignal?: AbortSignal,
   toolContext?: ToolExecutionContext,
-  allowedToolNames?: Set<string>
+  allowedToolNames?: Set<string>,
+  localTools?: Tool[]
 ): Promise<ToolExecutionResult> {
   const name = toolCall.function.name
   let args: Record<string, unknown> = {}
@@ -328,12 +359,10 @@ async function startToolExecution(
       }
     } else {
       // 其他工具：直接执行（透传执行上下文，供需要归属校验的工具使用）
-      const content = await toolRegistry.executeByName(
-        name,
-        args,
-        signal,
-        toolContext
-      )
+      const local = localTools?.find((t) => t.name === name)
+      const content = local?.execute
+        ? await local.execute(args, signal, toolContext)
+        : await toolRegistry.executeByName(name, args, signal, toolContext)
 
       if (signal.aborted) {
         return {
@@ -481,7 +510,7 @@ export function createSSEStream(
  * 创建支持工具调用的 SSE 流（并行执行）
  */
 export function createSSEStreamWithTools(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
+  reader: ReadableStreamDefaultReader<Uint8Array> | undefined,
   context: StreamContextWithTools
 ): ReadableStream {
   const {
@@ -525,7 +554,12 @@ export function createSSEStreamWithTools(
 
   return new ReadableStream({
     async start(controller) {
-      const writer = new SSEWriter(controller, encoder, sessionId)
+      const writer = new RuntimeWriter(
+        controller,
+        encoder,
+        sessionId,
+        context.onEvent
+      )
 
       try {
         let thinkingContent = ''
@@ -549,25 +583,38 @@ export function createSSEStreamWithTools(
           cancelSignal,
           contextMessages,
           maxRounds: MAX_TOOL_ROUNDS,
+          forcePi: !!context.onAnswer,
+          onEvent: context.onEvent,
           async read(defer) {
             cancelSignal?.throwIfAborted()
             if (round >= MAX_TOOL_ROUNDS)
               throw new Error('Tool round limit exceeded')
+            if (!currentReader && context.open) {
+              const first = await context.open()
+              currentReader = first.reader
+              currentMessages = [...first.messages]
+              context.ready?.resolve()
+            }
+            if (!currentReader) throw new Error('Missing model stream')
             if (round > 0) {
-              const { reader: nextReader } = await createChatCompletion(
+              currentMessages = fitTools(
+                currentMessages,
+                toolDefinitions,
+                model,
+                enableThinking
+              )
+              const { reader: nextReader } = await openModel(
                 apiKey,
                 {
                   model,
-                  messages: currentMessages as Array<{
-                    role: 'system' | 'user' | 'assistant'
-                    content: string
-                  }>,
+
                   enableThinking,
                   thinkingBudget,
                   tools:
                     toolDefinitions.length > 0 ? toolDefinitions : undefined,
                   signal: cancelSignal,
-                }
+                },
+                currentMessages
               )
               currentReader = nextReader
             }
@@ -612,7 +659,8 @@ export function createSSEStreamWithTools(
               writer,
               cancelSignal,
               toolContext,
-              allowedToolNames
+              allowedToolNames,
+              context.onAnswer ? allowedTools : undefined
             ),
           finish(
             { answerContent: roundAnswer, toolCalls: roundToolCalls },
@@ -645,6 +693,7 @@ export function createSSEStreamWithTools(
             ]
           },
         })
+        if (cancelSignal?.aborted) context.ready?.reject(cancelSignal.reason)
         // 用户取消：不持久化、不发送 complete，直接静默关闭
         if (cancelSignal?.aborted) {
           console.log('[Stream] 用户取消，流结束')
@@ -668,12 +717,14 @@ export function createSSEStreamWithTools(
         )
 
         // 保存消息
-        await persistMessage(messageId, conversationId, userId, {
-          thinkingContent,
-          answerContent: contentWithImages,
-          toolCallsData: allToolCalls.length > 0 ? allToolCalls : null,
-          toolResultsData: allToolResults.length > 0 ? allToolResults : null,
-        })
+        if (context.onAnswer) context.onAnswer(contentWithImages)
+        else
+          await persistMessage(messageId, conversationId, userId, {
+            thinkingContent,
+            answerContent: contentWithImages,
+            toolCallsData: allToolCalls.length > 0 ? allToolCalls : null,
+            toolResultsData: allToolResults.length > 0 ? allToolResults : null,
+          })
 
         // Token 用量透传给前端（多轮累加）
         if (totalUsage.totalTokens > 0) writer.sendUsage(totalUsage)
@@ -686,6 +737,11 @@ export function createSSEStreamWithTools(
         writer.close()
         console.log('[Stream] 完成')
       } catch (error) {
+        context.ready?.reject(error)
+        context.onEvent?.({ type: 'error', error })
+        if (cancelSignal?.aborted) writer.close()
+        else if (error instanceof Error && error.name === 'AbortError')
+          writer.error(error)
         // 用户取消导致的 AbortError：静默结束（客户端已断开，前端自行保存了部分内容）
         if (
           cancelSignal?.aborted ||

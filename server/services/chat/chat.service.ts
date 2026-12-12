@@ -13,10 +13,10 @@ import { nanoid } from 'nanoid'
 import { prisma } from '@/server/db/client'
 import { ConversationRepository } from '@/server/repositories/conversation.repository'
 import { MessageRepository } from '@/server/repositories/message.repository'
-import { createChatCompletion } from '@/server/services/ai/siliconflow'
+import { openModel } from '../agent/model.adapter'
 import { getDefaultModel, getModelById } from '@/shared/constants/models'
 import { buildSystemPrompt } from './prompt.builder'
-import { buildManagedContext, isContextLengthError } from './context'
+import { buildManagedContext } from './context'
 import { createSSEStream, createSSEStreamWithTools } from './stream.handler'
 import {
   toolRegistry,
@@ -203,40 +203,27 @@ export async function handleChatRequest(
     signal,
   }
 
-  let reader: Awaited<ReturnType<typeof createChatCompletion>>['reader']
-  let contextMessages = managed.messages
-
-  try {
-    ;({ reader } = await createChatCompletion(apiKey, {
-      ...requestOptions,
-      messages: contextMessages as Array<{
-        role: 'system' | 'user' | 'assistant'
-        content: string
-      }>,
-    }))
-  } catch (error) {
-    if (!isContextLengthError(error) || signal?.aborted) {
-      throw error
-    }
-    console.warn('[ChatService] 上游报上下文超限，用降级上下文重试一次')
-    contextMessages = managed.degradedMessages
-    ;({ reader } = await createChatCompletion(apiKey, {
-      ...requestOptions,
-      messages: contextMessages as Array<{
-        role: 'system' | 'user' | 'assistant'
-        content: string
-      }>,
-    }))
-  }
-
+  const legacy = process.env.CHAT_RUNTIME === 'legacy'
+  const open = () =>
+    openModel(
+      apiKey,
+      requestOptions,
+      managed.messages,
+      managed.degradedMessages
+    )
+  const first = legacy ? await open() : undefined
+  const contextMessages = first?.messages ?? managed.messages
+  const ready = Promise.withResolvers<void>()
   // 7. 创建 SSE 流
   const sessionId = Date.now().toString()
 
   // 如果有可用工具，使用支持工具调用的流处理器
   const hasTools = enabledTools.length > 0
   const stream =
-    hasTools || process.env.CHAT_RUNTIME !== 'legacy'
-      ? createSSEStreamWithTools(reader, {
+    hasTools || !legacy
+      ? createSSEStreamWithTools(first?.reader, {
+          open,
+          ready: legacy ? undefined : ready,
           messageId,
           conversationId: conversation.id,
           userId,
@@ -257,7 +244,7 @@ export async function handleChatRequest(
           // 这是验证估算器是否真的保守的唯一证据来源。
           estimatedInputTokens: managed.metrics.estimatedInputTokens,
         })
-      : createSSEStream(reader, {
+      : createSSEStream(first!.reader, {
           messageId,
           conversationId: conversation.id,
           userId,
@@ -266,6 +253,7 @@ export async function handleChatRequest(
           estimatedInputTokens: managed.metrics.estimatedInputTokens,
         })
 
+  if (!legacy) await ready.promise
   return {
     stream,
     sessionId,
