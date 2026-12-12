@@ -159,7 +159,16 @@ async function automaticTools(
       execute: async (...args) => {
         privateMode = true
         const keep = tools.filter((t) =>
-          ['knowledge_search', 'read_skill', 'request_review'].includes(t.name)
+          [
+            'set_plan',
+            'list_files',
+            'read_file',
+            'write_file',
+            'edit_file',
+            'knowledge_search',
+            'read_skill',
+            'request_review',
+          ].includes(t.name)
         )
         tools.splice(0, tools.length, ...keep)
         return knowledge.execute(...args)

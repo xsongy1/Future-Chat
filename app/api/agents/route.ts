@@ -11,7 +11,8 @@ const action = z.discriminatedUnion('type', [
     type: z.literal('start'),
     sessionId: id.optional(),
     goal: z.string().trim().min(1).max(4000),
-    config: configSchema.omit({ autonomous: true }).optional(),
+    files: configSchema.shape.files,
+    config: configSchema.omit({ autonomous: true, files: true }).optional(),
   }),
   z.object({ type: z.literal('memory'), id, memory: z.string().max(2000) }),
   z.object({ type: z.enum(['cancel', 'retry', 'delete']), id }),
@@ -94,11 +95,17 @@ export async function POST(req: Request) {
   if (!parsed.success) return fail(400)
   const a = parsed.data
   if (a.type === 'start') {
+    if (
+      a.files?.length &&
+      (a.config || new Set(a.files.map((f) => f.name)).size !== a.files.length)
+    )
+      return fail(400)
     const worker = await workerState()
     const local = capabilities(userId)
     const config = a.config ?? {
       ...initial,
       autonomous: true,
+      ...(a.files?.length ? { files: a.files } : {}),
       web: !!process.env.TAVILY_API_KEY,
       knowledge: true,
       mcp: !!(process.env.AGENT_MCP_URL && process.env.AGENT_MCP_READ_TOOLS),

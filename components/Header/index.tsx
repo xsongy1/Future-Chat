@@ -30,7 +30,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 
-export function Header() {
+export function Header({ leading }: { leading?: React.ReactNode }) {
   const params = useParams()
   const conversationId = params.conversationId as string | undefined
   
@@ -60,7 +60,7 @@ export function Header() {
     <header className="sticky top-0 z-10 h-[60px] flex items-center justify-between px-6 bg-background border-none">
       {/* 左侧：模型选择器 */}
       <div className="flex items-center gap-3">
-        <ModelSelector value={selectedModel} onChange={setModel} />
+        {leading ?? <ModelSelector value={selectedModel} onChange={setModel} />}
       </div>
 
       {/* 右侧：操作按钮 */}

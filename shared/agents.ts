@@ -5,8 +5,20 @@ export const skills = {
   report: '按摘要、证据、风险和建议组织报告，保留可核对的来源。',
   checklist: '输出可执行的清单，每项包含验收条件。',
 }
+export const fileSchema = z.object({
+  name: z
+    .string()
+    .max(90)
+    .regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_ .()-]*\.(txt|md|csv|json)$/iu),
+  content: z
+    .string()
+    .max(32000)
+    .refine((value) => !value.includes('\0')),
+})
+export type WorkspaceFile = z.infer<typeof fileSchema>
 export const configSchema = z
   .object({
+    files: z.array(fileSchema).max(3).optional(),
     role: z.string().trim().min(1).max(500),
     skill: z
       .string()
@@ -21,15 +33,19 @@ export const configSchema = z
     computer: z.boolean().optional(),
   })
   .strict()
+const planSchema = z.array(z.string().max(100)).max(6).optional()
 export const stepSchema = z.object({
   role: z.string(),
   output: z.string(),
+  plan: planSchema,
+  files: z.array(fileSchema).max(4).optional(),
   tools: z.array(z.string()),
 })
 export type Config = z.infer<typeof configSchema>
 export type Step = z.infer<typeof stepSchema>
 export type Progress = {
   role?: string
+  plan?: string[]
   preview?: string
   activity?: string
   error?: string

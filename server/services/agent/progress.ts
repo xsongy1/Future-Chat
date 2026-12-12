@@ -74,5 +74,13 @@ export function track(role: string, save: (value: Progress) => Promise<void>) {
       })
     return flushing
   }
-  return { event, notice, flush }
+  return {
+    event,
+    notice,
+    flush,
+    plan(items: string[]) {
+      state.plan = items
+      dirty = true
+    },
+  }
 }

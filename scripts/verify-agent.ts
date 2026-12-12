@@ -136,6 +136,71 @@ async function main() {
         review ? ['执行', '复核', '交付'] : ['执行']
       )
     }
+    for (const first of [true, false]) {
+      const task = await prisma.agentJob.create({
+        data: {
+          sessionId: session.id,
+          goal: 'update file',
+          config: {
+            ...initial,
+            autonomous: true,
+            web: true,
+            ...(first ? { files: [{ name: 'notes.md', content: 'abc' }] } : {}),
+          },
+        },
+      })
+      let count = 0
+      global.fetch = async (_, init) => {
+        const input = JSON.parse(String(init?.body))
+        const names = input.tools.map(
+          (t: { function: { name: string } }) => t.function.name
+        )
+        assert(names.includes('edit_file') && !names.includes('web_search'))
+        const calls = [
+          ['set_plan', { steps: '检查文件\n修改文本' }],
+          ['read_file', { name: 'notes.md' }],
+          [
+            'edit_file',
+            {
+              name: 'notes.md',
+              before: first ? 'abc' : 'def',
+              after: first ? 'def' : 'ghi',
+            },
+          ],
+        ]
+        const call = calls[count++]
+        const delta = call
+          ? {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call' + count,
+                  function: {
+                    name: call[0],
+                    arguments: JSON.stringify(call[1]),
+                  },
+                },
+              ],
+            }
+          : { content: 'saved' }
+        return new Response(
+          'data: ' +
+            JSON.stringify({ choices: [{ delta }] }) +
+            '\n\ndata: [DONE]\n\n'
+        )
+      }
+      await processNext()
+      const saved = await prisma.agentJob.findUniqueOrThrow({
+        where: { id: task.id },
+      })
+      assert.equal(saved.status, 'done')
+      const step = (
+        saved.steps as { files: { content: string }[]; plan: string[] }[]
+      )[0]
+      assert.equal(step.files[0].content, first ? 'def' : 'ghi')
+      assert.equal(step.plan.length, 2)
+    }
+    console.log('workspace file edits and follow-up passed')
     console.log('worker heartbeat, direct response and adaptive review passed')
     await prisma.agentJob.update({
       where: { id: job.id },

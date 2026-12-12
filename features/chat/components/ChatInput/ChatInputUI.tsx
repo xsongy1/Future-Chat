@@ -11,6 +11,7 @@
  * @module modules/chat-input/ChatInputUI
  */
 
+import { composerClass } from './composer'
 import { useCallback, useRef, useState } from 'react'
 import { ArrowUp, Mic, Loader2, Brain, Square, X, FileUp, Paintbrush, Search, BookOpen, ChevronDown } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -242,7 +243,7 @@ export function ChatInputUI({
         )}
 
         {/* 统一的输入模块容器 */}
-        <div className="bg-background rounded-3xl p-3 shadow-[0_2px_8px_rgba(0,0,0,0.08)] hover:shadow-[0_4px_16px_rgba(0,0,0,0.12)] transition-shadow">
+        <div className={composerClass}>
           {/* 第一层：纯输入框 */}
           <form onSubmit={onSubmit} className="relative mb-2" id="chat-input-form">
             <input
