@@ -30,7 +30,7 @@ afterEach(() => {
 })
 describe('workspace permissions', () => {
   it('limits reads and writes to authenticated owner', async () => {
-    await GET()
+    await GET(new Request('http://localhost/api/agents'))
     expect(db.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { userId: 'owner' } })
     )
@@ -54,6 +54,20 @@ describe('workspace permissions', () => {
         where: expect.objectContaining({ session: { userId: 'owner' } }),
       })
     )
+  })
+  it('polls only matching jobs and excludes memory and config', async () => {
+    await GET(
+      new Request('http://localhost/api/agents?sessionId=s&job=a&job=b')
+    )
+    expect(db.findMany).toHaveBeenCalledWith({
+      where: {
+        sessionId: 's',
+        session: { userId: 'owner' },
+        id: { in: ['a', 'b'] },
+      },
+      select: { id: true, status: true, steps: true },
+    })
+    expect(db.findFirst).not.toHaveBeenCalled()
   })
   it('rejects arbitrary tools and MCP locations', async () => {
     expect(

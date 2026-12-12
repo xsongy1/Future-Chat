@@ -26,39 +26,61 @@ const fail = (status: number) =>
     },
     { status }
   )
-export async function GET() {
+export async function GET(req: Request) {
   const userId = await getCurrentUserId().catch(() => null)
   if (!userId) return fail(401)
-  const sessions = await prisma.agentSession.findMany({
-    where: { userId },
-    orderBy: { createdAt: 'desc' },
-    take: 50,
-    select: {
-      id: true,
-      title: true,
-      memory: true,
-      jobs: {
-        orderBy: { createdAt: 'desc' },
-        take: 20,
-        select: {
-          id: true,
-          status: true,
-          goal: true,
-          steps: true,
-          config: true,
-        },
-      },
-    },
-  })
+
+  const params = new URL(req.url).searchParams
+  const sessionId = params.get('sessionId')
+  const active = params.getAll('job')
+  const headers = { 'Cache-Control': 'private, no-store' }
+  if (active.length) {
+    if (!sessionId || active.length > 20) return fail(400)
+    const updates = await prisma.agentJob.findMany({
+      where: { sessionId, session: { userId }, id: { in: active } },
+      select: { id: true, status: true, steps: true },
+    })
+    return Response.json({ updates }, { headers })
+  }
+  const [sessions, session] = await Promise.all([
+    prisma.agentSession.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+      select: { id: true, title: true },
+    }),
+    sessionId
+      ? prisma.agentSession.findFirst({
+          where: { id: sessionId, userId },
+          select: {
+            id: true,
+            title: true,
+            memory: true,
+            jobs: {
+              orderBy: { createdAt: 'desc' },
+              take: 20,
+              select: {
+                id: true,
+                status: true,
+                goal: true,
+                steps: true,
+                config: true,
+              },
+            },
+          },
+        })
+      : null,
+  ])
   return Response.json(
     {
       sessions,
+      session,
       customSkills: [...(await skillCatalog()).keys()].filter((k) =>
         k.startsWith('custom:')
       ),
       mcp: !!(process.env.AGENT_MCP_URL && process.env.AGENT_MCP_READ_TOOLS),
     },
-    { headers: { 'Cache-Control': 'private, no-store' } }
+    { headers }
   )
 }
 export async function POST(req: Request) {
@@ -71,13 +93,20 @@ export async function POST(req: Request) {
   const a = parsed.data
   if (a.type === 'start') {
     if (!(await skillCatalog()).has(a.config.skill)) return fail(400)
-    const session = a.sessionId
-      ? await prisma.agentSession.findFirst({
-          where: { id: a.sessionId, userId },
-        })
-      : await prisma.agentSession.create({
-          data: { userId, title: a.goal.slice(0, 40) },
-        })
+    if (!a.sessionId) {
+      const session = await prisma.agentSession.create({
+        data: {
+          userId,
+          title: Array.from(a.goal).slice(0, 40).join(''),
+          jobs: { create: { goal: a.goal, config: a.config } },
+        },
+        select: { id: true, jobs: { select: { id: true } } },
+      })
+      return Response.json({ sessionId: session.id, jobId: session.jobs[0].id })
+    }
+    const session = await prisma.agentSession.findFirst({
+      where: { id: a.sessionId, userId },
+    })
     if (!session) return fail(404)
     const job = await prisma.agentJob.create({
       data: { sessionId: session.id, goal: a.goal, config: a.config },

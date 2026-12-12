@@ -9,9 +9,13 @@ async function main() {
   process.on('SIGINT', () => {
     stopping = true
   })
+  let nextSweep = 0
   while (!stopping) {
     try {
-      if (!(await processNext())) await sleep(2000)
+      const sweep = Date.now() >= nextSweep
+      const worked = await processNext(sweep)
+      if (sweep) nextSweep = Date.now() + 30000
+      if (!worked) await sleep(2000)
     } catch {
       console.warn('Agent queue unavailable. Check database and migrations.')
       await sleep(5000)

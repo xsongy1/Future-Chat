@@ -61,7 +61,10 @@ vi.mock('@/server/services/tools/image-generation', () => ({
   })),
 }))
 
-import { createSSEStreamWithTools } from '@/server/services/chat/stream.handler'
+import {
+  createSSEStream,
+  createSSEStreamWithTools,
+} from '@/server/services/chat/stream.handler'
 
 const encoder = new TextEncoder()
 
@@ -302,4 +305,49 @@ it('Pi propagates first request failures before SSE headers', async () => {
   } finally {
     vi.unstubAllEnvs()
   }
+})
+
+it('保留无尾换行的最后一段正文和跨字节中文', async () => {
+  const data = encoder.encode(
+    'data: {"choices":[{"delta":{"content":"结束"}}]}'
+  )
+  const reader = new ReadableStream<Uint8Array>({
+    start(c) {
+      for (const b of data) c.enqueue(Uint8Array.of(b))
+      c.close()
+    },
+  }).getReader()
+  const output = vi.fn()
+  await drain(
+    createSSEStreamWithTools(reader, { ...makeContext(), onAnswer: output })
+  )
+  expect(output).toHaveBeenCalledWith('结束')
+})
+it('上游流内错误不能作为成功结果保存', async () => {
+  const output = vi.fn()
+  const stream = createSSEStreamWithTools(
+    makeUpstreamStream([{ error: { message: 'failed' } }]),
+    { ...makeContext(), onAnswer: output }
+  )
+  await expect(drain(stream)).rejects.toThrow()
+  expect(output).not.toHaveBeenCalled()
+})
+it('后台任务不生成无消费者的 SSE 数据', async () => {
+  const output = vi.fn()
+  const stream = createSSEStreamWithTools(
+    makeUpstreamStream([{ choices: [{ delta: { content: '结果' } }] }]),
+    { ...makeContext(), onAnswer: output }
+  )
+  expect(await new Response(stream).text()).toBe('')
+  expect(output).toHaveBeenCalledWith('结果')
+})
+
+it('旧内核取消单轮聊天时关闭流且不写入答案', async () => {
+  h.persistMessage.mockClear()
+  const stream = createSSEStream(makeUpstreamStream([]), {
+    ...makeContext(),
+    cancelSignal: AbortSignal.abort(),
+  })
+  expect(await drain(stream)).toEqual([])
+  expect(h.persistMessage).not.toHaveBeenCalled()
 })

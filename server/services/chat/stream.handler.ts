@@ -36,9 +36,10 @@ class RuntimeWriter extends SSEWriter {
     controller: ReadableStreamDefaultController,
     encoder: TextEncoder,
     session: string,
-    private emit?: (event: RuntimeEvent) => void
+    private emit?: (event: RuntimeEvent) => void,
+    background = false
   ) {
-    super(controller, encoder, session)
+    super(controller, encoder, session, background)
   }
   override sendAnswer(content: string) {
     this.emit?.({ type: 'text_delta', content })
@@ -157,10 +158,11 @@ async function consumeAIResponse(
   const startedTools = new Set<string>()
 
   while (true) {
+    cancelSignal?.throwIfAborted()
     const { done, value } = await reader.read()
-    if (done) break
-
-    buffer += decoder.decode(value, { stream: true })
+    buffer += done
+      ? decoder.decode() + '\n'
+      : decoder.decode(value, { stream: true })
     const { lines, remaining } = splitSSEBuffer(buffer)
     buffer = remaining
 
@@ -168,87 +170,85 @@ async function consumeAIResponse(
       const data = parseSSELine(line)
       if (!data) continue
 
-      try {
-        const parsed = JSON.parse(data)
-        const delta = parsed.choices?.[0]?.delta
+      const parsed = JSON.parse(data)
+      if (parsed.error) throw new Error('模型服务返回流式错误')
+      const delta = parsed.choices?.[0]?.delta
 
-        // Token 用量（OpenAI 兼容流式响应在末尾 chunk 携带 usage）
-        if (parsed.usage) {
-          usage = {
-            inputTokens: parsed.usage.prompt_tokens ?? 0,
-            outputTokens: parsed.usage.completion_tokens ?? 0,
-            totalTokens: parsed.usage.total_tokens ?? 0,
-          }
+      // Token 用量（OpenAI 兼容流式响应在末尾 chunk 携带 usage）
+      if (parsed.usage) {
+        usage = {
+          inputTokens: parsed.usage.prompt_tokens ?? 0,
+          outputTokens: parsed.usage.completion_tokens ?? 0,
+          totalTokens: parsed.usage.total_tokens ?? 0,
         }
+      }
 
-        // thinking
-        if (delta?.reasoning_content) {
-          thinkingContent += delta.reasoning_content
-          writer.sendThinking(delta.reasoning_content)
-        }
+      // thinking
+      if (delta?.reasoning_content) {
+        thinkingContent += delta.reasoning_content
+        writer.sendThinking(delta.reasoning_content)
+      }
 
-        // answer
-        if (delta?.content) {
-          answerContent += delta.content
-          writer.sendAnswer(delta.content)
-        }
+      // answer
+      if (delta?.content) {
+        answerContent += delta.content
+        writer.sendAnswer(delta.content)
+      }
 
-        // tool_calls（流式收集；仅工具流需要）
-        if (collectTools && delta?.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0
-            if (!toolCallsChunks[idx]) toolCallsChunks[idx] = { index: idx }
-            if (tc.id) toolCallsChunks[idx].id = tc.id
-            if (tc.function) {
-              if (!toolCallsChunks[idx].function)
-                toolCallsChunks[idx].function = {}
-              if (tc.function.name)
-                toolCallsChunks[idx].function!.name = tc.function.name
-              if (tc.function.arguments) {
-                toolCallsChunks[idx].function!.arguments =
-                  (toolCallsChunks[idx].function!.arguments || '') +
-                  tc.function.arguments
-              }
-            }
-
-            // 检查是否可以启动工具（有完整的 id、name 和有效的 JSON arguments）
-            const chunk = toolCallsChunks[idx]
-            if (
-              collectTools === true &&
-              chunk.id &&
-              chunk.function?.name &&
-              !startedTools.has(chunk.id)
-            ) {
-              // 尝试解析 arguments，如果是完整的 JSON 就启动
-              const args = chunk.function.arguments || ''
-              if (isCompleteJSON(args)) {
-                startedTools.add(chunk.id)
-                const toolCall: ToolCall = {
-                  id: chunk.id,
-                  type: 'function',
-                  function: { name: chunk.function.name, arguments: args },
-                }
-                writer.sendToolCall(toolCall)
-                console.log(
-                  `[Stream] 启动工具: ${chunk.function.name}, args: ${args}`
-                )
-                toolPromises.push(
-                  startToolExecution(
-                    toolCall,
-                    writer,
-                    cancelSignal,
-                    toolContext,
-                    allowedToolNames
-                  )
-                )
-              }
+      // tool_calls（流式收集；仅工具流需要）
+      if (collectTools && delta?.tool_calls) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0
+          if (!toolCallsChunks[idx]) toolCallsChunks[idx] = { index: idx }
+          if (tc.id) toolCallsChunks[idx].id = tc.id
+          if (tc.function) {
+            if (!toolCallsChunks[idx].function)
+              toolCallsChunks[idx].function = {}
+            if (tc.function.name)
+              toolCallsChunks[idx].function!.name = tc.function.name
+            if (tc.function.arguments) {
+              toolCallsChunks[idx].function!.arguments =
+                (toolCallsChunks[idx].function!.arguments || '') +
+                tc.function.arguments
             }
           }
+
+          // 检查是否可以启动工具（有完整的 id、name 和有效的 JSON arguments）
+          const chunk = toolCallsChunks[idx]
+          if (
+            collectTools === true &&
+            chunk.id &&
+            chunk.function?.name &&
+            !startedTools.has(chunk.id)
+          ) {
+            // 尝试解析 arguments，如果是完整的 JSON 就启动
+            const args = chunk.function.arguments || ''
+            if (isCompleteJSON(args)) {
+              startedTools.add(chunk.id)
+              const toolCall: ToolCall = {
+                id: chunk.id,
+                type: 'function',
+                function: { name: chunk.function.name, arguments: args },
+              }
+              writer.sendToolCall(toolCall)
+              console.log(
+                `[Stream] 启动工具: ${chunk.function.name}, args: ${args}`
+              )
+              toolPromises.push(
+                startToolExecution(
+                  toolCall,
+                  writer,
+                  cancelSignal,
+                  toolContext,
+                  allowedToolNames
+                )
+              )
+            }
+          }
         }
-      } catch {
-        /* ignore */
       }
     }
+    if (done) break
   }
 
   // 构建完整的 toolCalls
@@ -476,6 +476,10 @@ export function createSSEStream(
       try {
         const { thinkingContent, answerContent, usage } =
           await consumeAIResponse(reader, writer, cancelSignal, false)
+        if (cancelSignal?.aborted) {
+          writer.close()
+          return
+        }
 
         await persistMessage(messageId, conversationId, userId, {
           thinkingContent,
@@ -492,15 +496,8 @@ export function createSSEStream(
         writer.sendComplete()
         writer.close()
       } catch (error) {
-        // 用户取消导致的 AbortError：静默结束（客户端已断开，前端自行保存了部分内容）
-        if (
-          cancelSignal?.aborted ||
-          (error instanceof Error && error.name === 'AbortError')
-        ) {
-          console.log('[Stream] 流被取消（AbortError）')
-          return
-        }
-        writer.error(error)
+        if (cancelSignal?.aborted) writer.close()
+        else writer.error(error)
       }
     },
   })
@@ -558,7 +555,8 @@ export function createSSEStreamWithTools(
         controller,
         encoder,
         sessionId,
-        context.onEvent
+        context.onEvent,
+        !!context.onAnswer
       )
 
       try {
@@ -739,15 +737,8 @@ export function createSSEStreamWithTools(
       } catch (error) {
         context.ready?.reject(error)
         context.onEvent?.({ type: 'error', error })
-        if (cancelSignal?.aborted) writer.close()
-        else if (error instanceof Error && error.name === 'AbortError')
-          writer.error(error)
-        // 用户取消导致的 AbortError：静默结束（客户端已断开，前端自行保存了部分内容）
-        if (
-          cancelSignal?.aborted ||
-          (error instanceof Error && error.name === 'AbortError')
-        ) {
-          console.log('[Stream] 流被取消（AbortError）')
+        if (cancelSignal?.aborted) {
+          writer.close()
           return
         }
         console.error('[Stream] 错误:', error)

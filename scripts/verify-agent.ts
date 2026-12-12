@@ -87,7 +87,37 @@ async function main() {
       data: { status: 'cancelled' },
     })
     assert.equal(await processNext(), false)
-    console.log('resume, cancellation and owner filtering passed')
+    await prisma.agentJob.update({
+      where: { id: job.id },
+      data: { status: 'queued', steps: [] },
+    })
+    global.fetch = async (_, opts) => {
+      await prisma.agentJob.update({
+        where: { id: job.id },
+        data: { status: 'cancelled', lease: null },
+      })
+      const signal = opts!.signal!
+      return new Promise<Response>((_, reject) => {
+        const timeout = setTimeout(
+          () => reject(new Error('cancel timeout')),
+          5000
+        )
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timeout)
+            reject(signal.reason)
+          },
+          { once: true }
+        )
+      })
+    }
+    const start = Date.now()
+    await processNext()
+    assert(Date.now() - start < 4500)
+    assert.equal((await read()).status, 'cancelled')
+    assert.deepEqual((await read()).steps, [])
+    console.log('resume, running cancellation and owner filtering passed')
   } finally {
     await prisma.$disconnect()
     await admin.$executeRawUnsafe('DROP SCHEMA "' + schema + '" CASCADE')

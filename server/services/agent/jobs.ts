@@ -100,23 +100,24 @@ async function perform(
       if (event.type === 'tool_start') names.push(event.name)
     },
   })
-  await stream.pipeTo(new WritableStream({ write() {} }))
+  await stream.getReader().closed
   signal.throwIfAborted()
   if (!output.trim()) throw new Error('No output')
   return { output, tools: names }
 }
-export async function processNext() {
+export async function processNext(checkStale = true) {
   const stale = new Date(Date.now() - 120000)
-  await prisma.agentJob.updateMany({
-    where: { status: 'running', updatedAt: { lt: stale } },
-    data: { status: 'interrupted', lease: null },
-  })
+  if (checkStale)
+    await prisma.agentJob.updateMany({
+      where: { status: 'running', updatedAt: { lt: stale } },
+      data: { status: 'interrupted', lease: null },
+    })
   const job = await prisma.agentJob.findFirst({
     where: {
       status: 'queued',
       session: { jobs: { none: { status: 'running' } } },
     },
-    orderBy: { createdAt: 'asc' },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     include: { session: { include: { user: { select: { apiKey: true } } } } },
   })
   if (!job) return false
@@ -136,19 +137,28 @@ export async function processNext() {
     controller.signal,
     AbortSignal.timeout(900000),
   ])
+  // Observe cancellation frequently, but renew the lease only every 30s.
+  let renewed = Date.now()
+  let checking = false
   const heartbeat = setInterval(async () => {
+    if (checking || signal.aborted) return
+    checking = true
     try {
-      if (
-        !(
-          await prisma.agentJob.updateMany({
-            where,
-            data: { updatedAt: new Date() },
-          })
-        ).count
+      if (Date.now() - renewed >= 30000) {
+        const changed = await prisma.agentJob.updateMany({
+          where,
+          data: { updatedAt: new Date() },
+        })
+        if (!changed.count) controller.abort()
+        renewed = Date.now()
+      } else if (
+        !(await prisma.agentJob.findFirst({ where, select: { id: true } }))
       )
         controller.abort()
     } catch {
       controller.abort()
+    } finally {
+      checking = false
     }
   }, 1500)
   try {
@@ -170,6 +180,7 @@ export async function processNext() {
       },
       orderBy: { createdAt: 'desc' },
       take: 3,
+      select: { goal: true, steps: true },
     })
     const history = past
       .reverse()
@@ -207,15 +218,16 @@ export async function processNext() {
       data: { status: 'done', lease: null },
     })
   } catch (error) {
-    console.warn(
-      'Agent job failed',
-      job.id,
-      error instanceof Error ? error.name : 'unknown'
-    )
-    await prisma.agentJob.updateMany({
+    const changed = await prisma.agentJob.updateMany({
       where,
       data: { status: 'failed', lease: null },
     })
+    if (changed.count)
+      console.warn(
+        'Agent job failed',
+        job.id,
+        error instanceof Error ? error.name : 'unknown'
+      )
   } finally {
     clearInterval(heartbeat)
   }
