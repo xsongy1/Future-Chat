@@ -1,0 +1,49 @@
+import { z } from 'zod'
+export const skills = {
+  concise: '先给出结论，再列出三条依据。标出不确定之处。',
+  report: '按摘要、证据、风险和建议组织报告，保留可核对的来源。',
+  checklist: '输出可执行的清单，每项包含验收条件。',
+}
+export const configSchema = z
+  .object({
+    role: z.string().trim().min(1).max(500),
+    skill: z
+      .string()
+      .regex(/^(report|concise|checklist|custom:[a-zA-Z0-9_-]{1,48})$/),
+    team: z.boolean(),
+    web: z.boolean(),
+    knowledge: z.boolean(),
+    mcp: z.boolean(),
+    browser: z.boolean().optional(),
+    computer: z.boolean().optional(),
+  })
+  .strict()
+export const stepSchema = z.object({
+  role: z.string(),
+  output: z.string(),
+  tools: z.array(z.string()),
+})
+export type Config = z.infer<typeof configSchema>
+export type Step = z.infer<typeof stepSchema>
+export type Session = {
+  id: string
+  title: string
+  memory: string
+  jobs: {
+    id: string
+    goal: string
+    status: string
+    steps: Step[]
+    config: Config
+  }[]
+}
+export const busy = (status: string) =>
+  status === 'queued' || status === 'running'
+export const initial: Config = {
+  role: '研究助理',
+  skill: 'report',
+  team: true,
+  web: false,
+  knowledge: false,
+  mcp: false,
+}

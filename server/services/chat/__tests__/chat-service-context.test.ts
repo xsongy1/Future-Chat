@@ -177,6 +177,7 @@ function makeHistory(turns: number, tokensPerMessage: number) {
 }
 
 beforeEach(() => {
+  vi.stubEnv('CHAT_RUNTIME', 'legacy')
   process.env.CONTEXT_WINDOW_OVERRIDE = SMALL_WINDOW
   h.messages = []
   h.requests.length = 0
@@ -190,6 +191,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   delete process.env.CONTEXT_WINDOW_OVERRIDE
 })
 

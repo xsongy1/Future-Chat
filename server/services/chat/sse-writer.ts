@@ -13,16 +13,23 @@ export class SSEWriter {
   private _sessionId: string
   private _closed = false
 
-  constructor(controller: ReadableStreamDefaultController, encoder: TextEncoder, sessionId: string) {
+  constructor(
+    controller: ReadableStreamDefaultController,
+    encoder: TextEncoder,
+    sessionId: string,
+    private readonly background = false
+  ) {
     this._controller = controller
     this._encoder = encoder
     this._sessionId = sessionId
   }
 
   private _send(data: Record<string, unknown>): void {
-    if (this._closed) return
+    if (this._closed || this.background) return
     try {
-      this._controller.enqueue(this._encoder.encode(`data: ${JSON.stringify(data)}\n\n`))
+      this._controller.enqueue(
+        this._encoder.encode(`data: ${JSON.stringify(data)}\n\n`)
+      )
     } catch {
       this._closed = true
     }
@@ -37,8 +44,13 @@ export class SSEWriter {
   }
 
   sendToolCall(tc: ToolCall): void {
+    if (this.background) return
     let args: Record<string, unknown> = {}
-    try { args = JSON.parse(tc.function.arguments) } catch { /* ignore */ }
+    try {
+      args = JSON.parse(tc.function.arguments)
+    } catch {
+      /* ignore */
+    }
 
     const event: Record<string, unknown> = {
       type: 'tool_call',
@@ -49,7 +61,10 @@ export class SSEWriter {
 
     // 复用同一个 query 字段：web_search 与 knowledge_search 都有一个自然语言 query，
     // 前端「搜索中…」/「正在查询知识库…」都读它
-    if (tc.function.name === 'web_search' || tc.function.name === 'knowledge_search') {
+    if (
+      tc.function.name === 'web_search' ||
+      tc.function.name === 'knowledge_search'
+    ) {
       event.query = args.query
     }
     if (tc.function.name === 'generate_image') event.prompt = args.prompt
@@ -58,12 +73,28 @@ export class SSEWriter {
   }
 
   sendToolProgress(toolCallId: string, progress: number): void {
-    this._send({ type: 'tool_progress', toolCallId, progress, sessionId: this._sessionId })
+    this._send({
+      type: 'tool_progress',
+      toolCallId,
+      progress,
+      sessionId: this._sessionId,
+    })
   }
 
-  sendToolResult(result: { toolCallId: string; name: string; success: boolean; content: string; cancelled?: boolean }): void {
+  sendToolResult(result: {
+    toolCallId: string
+    name: string
+    success: boolean
+    content: string
+    cancelled?: boolean
+  }): void {
+    if (this.background) return
     let parsed: Record<string, unknown> = {}
-    try { parsed = JSON.parse(result.content) } catch { /* ignore */ }
+    try {
+      parsed = JSON.parse(result.content)
+    } catch {
+      /* ignore */
+    }
 
     const event: Record<string, unknown> = {
       type: 'tool_result',
@@ -97,25 +128,41 @@ export class SSEWriter {
   }
 
   sendComplete(): void {
-    if (this._closed) return
+    if (this._closed || this.background) return
     this._send({ type: 'complete', sessionId: this._sessionId })
-    try { this._controller.enqueue(this._encoder.encode('data: [DONE]\n\n')) } catch { /* ignore */ }
+    try {
+      this._controller.enqueue(this._encoder.encode('data: [DONE]\n\n'))
+    } catch {
+      /* ignore */
+    }
   }
 
   /** Token 用量透传（来自上游 AI 响应的 usage 字段，供前端监控成本/吞吐） */
-  sendUsage(usage: { inputTokens: number; outputTokens: number; totalTokens: number }): void {
+  sendUsage(usage: {
+    inputTokens: number
+    outputTokens: number
+    totalTokens: number
+  }): void {
     this._send({ type: 'usage', usage, sessionId: this._sessionId })
   }
 
   close(): void {
     if (this._closed) return
     this._closed = true
-    try { this._controller.close() } catch { /* ignore */ }
+    try {
+      this._controller.close()
+    } catch {
+      /* ignore */
+    }
   }
 
   error(err: unknown): void {
     if (this._closed) return
     this._closed = true
-    try { this._controller.error(err) } catch { /* ignore */ }
+    try {
+      this._controller.error(err)
+    } catch {
+      /* ignore */
+    }
   }
 }

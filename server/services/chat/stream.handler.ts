@@ -1,3 +1,5 @@
+import type { RuntimeEvent } from '../agent/events'
+import { runChatRuntime } from '../agent/runtime'
 /**
  * SSE 流处理器
  *
@@ -10,7 +12,7 @@
  */
 
 import { parseSSELine, splitSSEBuffer } from '@/shared/utils/sse'
-import { createChatCompletion } from '@/server/services/ai/siliconflow'
+import { openModel, fitTools } from '../agent/model.adapter'
 import { compareEstimatedToActual } from '@/server/services/chat/context'
 import {
   toolRegistry,
@@ -29,6 +31,29 @@ import { SSEWriter } from './sse-writer'
 import { persistMessage, processImageResults } from './message-persister'
 import { pickPersistedAnswer } from './round-answer'
 
+class RuntimeWriter extends SSEWriter {
+  constructor(
+    controller: ReadableStreamDefaultController,
+    encoder: TextEncoder,
+    session: string,
+    private emit?: (event: RuntimeEvent) => void,
+    background = false
+  ) {
+    super(controller, encoder, session, background)
+  }
+  override sendAnswer(content: string) {
+    this.emit?.({ type: 'text_delta', content })
+    super.sendAnswer(content)
+  }
+  override sendThinking(content: string) {
+    this.emit?.({ type: 'thinking_delta', content })
+    super.sendThinking(content)
+  }
+  override sendToolProgress(id: string, progress: number) {
+    this.emit?.({ type: 'tool_progress', id, progress })
+    super.sendToolProgress(id, progress)
+  }
+}
 export interface StreamContext {
   messageId: string
   conversationId: string
@@ -54,6 +79,13 @@ type ChatMessage = {
 export interface StreamContextWithTools extends StreamContext {
   apiKey: string
   model: string
+  open?: () => Promise<{
+    reader: ReadableStreamDefaultReader<Uint8Array>
+    messages: ChatMessage[]
+  }>
+  ready?: PromiseWithResolvers<void>
+  onEvent?: (event: RuntimeEvent) => void
+  onAnswer?: (answer: string) => void
   contextMessages: ChatMessage[]
   enableThinking: boolean
   thinkingBudget: number
@@ -70,7 +102,7 @@ export interface StreamContextWithTools extends StreamContext {
 }
 
 /** 工具执行结果 */
-interface ToolExecutionResult {
+export interface ToolExecutionResult {
   toolCallId: string
   name: string
   success: boolean
@@ -104,7 +136,7 @@ async function consumeAIResponse(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   writer: SSEWriter,
   cancelSignal: AbortSignal | undefined,
-  collectTools: boolean,
+  collectTools: boolean | 'defer',
   toolContext?: ToolExecutionContext,
   allowedToolNames?: Set<string>
 ): Promise<AIResponseResult> {
@@ -126,10 +158,11 @@ async function consumeAIResponse(
   const startedTools = new Set<string>()
 
   while (true) {
+    cancelSignal?.throwIfAborted()
     const { done, value } = await reader.read()
-    if (done) break
-
-    buffer += decoder.decode(value, { stream: true })
+    buffer += done
+      ? decoder.decode() + '\n'
+      : decoder.decode(value, { stream: true })
     const { lines, remaining } = splitSSEBuffer(buffer)
     buffer = remaining
 
@@ -137,86 +170,85 @@ async function consumeAIResponse(
       const data = parseSSELine(line)
       if (!data) continue
 
-      try {
-        const parsed = JSON.parse(data)
-        const delta = parsed.choices?.[0]?.delta
+      const parsed = JSON.parse(data)
+      if (parsed.error) throw new Error('模型服务返回流式错误')
+      const delta = parsed.choices?.[0]?.delta
 
-        // Token 用量（OpenAI 兼容流式响应在末尾 chunk 携带 usage）
-        if (parsed.usage) {
-          usage = {
-            inputTokens: parsed.usage.prompt_tokens ?? 0,
-            outputTokens: parsed.usage.completion_tokens ?? 0,
-            totalTokens: parsed.usage.total_tokens ?? 0,
-          }
+      // Token 用量（OpenAI 兼容流式响应在末尾 chunk 携带 usage）
+      if (parsed.usage) {
+        usage = {
+          inputTokens: parsed.usage.prompt_tokens ?? 0,
+          outputTokens: parsed.usage.completion_tokens ?? 0,
+          totalTokens: parsed.usage.total_tokens ?? 0,
         }
+      }
 
-        // thinking
-        if (delta?.reasoning_content) {
-          thinkingContent += delta.reasoning_content
-          writer.sendThinking(delta.reasoning_content)
-        }
+      // thinking
+      if (delta?.reasoning_content) {
+        thinkingContent += delta.reasoning_content
+        writer.sendThinking(delta.reasoning_content)
+      }
 
-        // answer
-        if (delta?.content) {
-          answerContent += delta.content
-          writer.sendAnswer(delta.content)
-        }
+      // answer
+      if (delta?.content) {
+        answerContent += delta.content
+        writer.sendAnswer(delta.content)
+      }
 
-        // tool_calls（流式收集；仅工具流需要）
-        if (collectTools && delta?.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0
-            if (!toolCallsChunks[idx]) toolCallsChunks[idx] = { index: idx }
-            if (tc.id) toolCallsChunks[idx].id = tc.id
-            if (tc.function) {
-              if (!toolCallsChunks[idx].function)
-                toolCallsChunks[idx].function = {}
-              if (tc.function.name)
-                toolCallsChunks[idx].function!.name = tc.function.name
-              if (tc.function.arguments) {
-                toolCallsChunks[idx].function!.arguments =
-                  (toolCallsChunks[idx].function!.arguments || '') +
-                  tc.function.arguments
-              }
-            }
-
-            // 检查是否可以启动工具（有完整的 id、name 和有效的 JSON arguments）
-            const chunk = toolCallsChunks[idx]
-            if (
-              chunk.id &&
-              chunk.function?.name &&
-              !startedTools.has(chunk.id)
-            ) {
-              // 尝试解析 arguments，如果是完整的 JSON 就启动
-              const args = chunk.function.arguments || ''
-              if (isCompleteJSON(args)) {
-                startedTools.add(chunk.id)
-                const toolCall: ToolCall = {
-                  id: chunk.id,
-                  type: 'function',
-                  function: { name: chunk.function.name, arguments: args },
-                }
-                writer.sendToolCall(toolCall)
-                console.log(
-                  `[Stream] 启动工具: ${chunk.function.name}, args: ${args}`
-                )
-                toolPromises.push(
-                  startToolExecution(
-                    toolCall,
-                    writer,
-                    cancelSignal,
-                    toolContext,
-                    allowedToolNames
-                  )
-                )
-              }
+      // tool_calls（流式收集；仅工具流需要）
+      if (collectTools && delta?.tool_calls) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0
+          if (!toolCallsChunks[idx]) toolCallsChunks[idx] = { index: idx }
+          if (tc.id) toolCallsChunks[idx].id = tc.id
+          if (tc.function) {
+            if (!toolCallsChunks[idx].function)
+              toolCallsChunks[idx].function = {}
+            if (tc.function.name)
+              toolCallsChunks[idx].function!.name = tc.function.name
+            if (tc.function.arguments) {
+              toolCallsChunks[idx].function!.arguments =
+                (toolCallsChunks[idx].function!.arguments || '') +
+                tc.function.arguments
             }
           }
+
+          // 检查是否可以启动工具（有完整的 id、name 和有效的 JSON arguments）
+          const chunk = toolCallsChunks[idx]
+          if (
+            collectTools === true &&
+            chunk.id &&
+            chunk.function?.name &&
+            !startedTools.has(chunk.id)
+          ) {
+            // 尝试解析 arguments，如果是完整的 JSON 就启动
+            const args = chunk.function.arguments || ''
+            if (isCompleteJSON(args)) {
+              startedTools.add(chunk.id)
+              const toolCall: ToolCall = {
+                id: chunk.id,
+                type: 'function',
+                function: { name: chunk.function.name, arguments: args },
+              }
+              writer.sendToolCall(toolCall)
+              console.log(
+                `[Stream] 启动工具: ${chunk.function.name}, args: ${args}`
+              )
+              toolPromises.push(
+                startToolExecution(
+                  toolCall,
+                  writer,
+                  cancelSignal,
+                  toolContext,
+                  allowedToolNames
+                )
+              )
+            }
+          }
         }
-      } catch {
-        /* ignore */
       }
     }
+    if (done) break
   }
 
   // 构建完整的 toolCalls
@@ -232,7 +264,7 @@ async function consumeAIResponse(
     }))
 
   // 流结束后，启动还没启动的工具（以防 JSON 在最后才完整）
-  if (collectTools) {
+  if (collectTools === true) {
     for (const tc of toolCalls) {
       if (!startedTools.has(tc.id)) {
         writer.sendToolCall(tc)
@@ -269,7 +301,8 @@ async function startToolExecution(
   writer: SSEWriter,
   cancelSignal?: AbortSignal,
   toolContext?: ToolExecutionContext,
-  allowedToolNames?: Set<string>
+  allowedToolNames?: Set<string>,
+  localTools?: Tool[]
 ): Promise<ToolExecutionResult> {
   const name = toolCall.function.name
   let args: Record<string, unknown> = {}
@@ -326,12 +359,10 @@ async function startToolExecution(
       }
     } else {
       // 其他工具：直接执行（透传执行上下文，供需要归属校验的工具使用）
-      const content = await toolRegistry.executeByName(
-        name,
-        args,
-        signal,
-        toolContext
-      )
+      const local = localTools?.find((t) => t.name === name)
+      const content = local?.execute
+        ? await local.execute(args, signal, toolContext)
+        : await toolRegistry.executeByName(name, args, signal, toolContext)
 
       if (signal.aborted) {
         return {
@@ -445,6 +476,10 @@ export function createSSEStream(
       try {
         const { thinkingContent, answerContent, usage } =
           await consumeAIResponse(reader, writer, cancelSignal, false)
+        if (cancelSignal?.aborted) {
+          writer.close()
+          return
+        }
 
         await persistMessage(messageId, conversationId, userId, {
           thinkingContent,
@@ -461,15 +496,8 @@ export function createSSEStream(
         writer.sendComplete()
         writer.close()
       } catch (error) {
-        // 用户取消导致的 AbortError：静默结束（客户端已断开，前端自行保存了部分内容）
-        if (
-          cancelSignal?.aborted ||
-          (error instanceof Error && error.name === 'AbortError')
-        ) {
-          console.log('[Stream] 流被取消（AbortError）')
-          return
-        }
-        writer.error(error)
+        if (cancelSignal?.aborted) writer.close()
+        else writer.error(error)
       }
     },
   })
@@ -479,7 +507,7 @@ export function createSSEStream(
  * 创建支持工具调用的 SSE 流（并行执行）
  */
 export function createSSEStreamWithTools(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
+  reader: ReadableStreamDefaultReader<Uint8Array> | undefined,
   context: StreamContextWithTools
 ): ReadableStream {
   const {
@@ -523,16 +551,18 @@ export function createSSEStreamWithTools(
 
   return new ReadableStream({
     async start(controller) {
-      const writer = new SSEWriter(controller, encoder, sessionId)
+      const writer = new RuntimeWriter(
+        controller,
+        encoder,
+        sessionId,
+        context.onEvent,
+        !!context.onAnswer
+      )
 
       try {
         let thinkingContent = ''
         let finalAnswerContent = ''
-        let totalUsage: {
-          inputTokens: number
-          outputTokens: number
-          totalTokens: number
-        } | null = null
+        const totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
         const allToolCalls: ToolCall[] = []
         const allToolResults: Array<{
           toolCallId: string
@@ -544,107 +574,124 @@ export function createSSEStreamWithTools(
         let currentReader = reader
         let round = 0
 
-        while (round < MAX_TOOL_ROUNDS) {
-          // 客户端已断开/取消：停止继续消费上游流和调用 AI
-          if (cancelSignal?.aborted) {
-            console.log('[Stream] 用户已取消，终止工具循环')
-            break
-          }
+        await runChatRuntime({
+          model,
+          enableThinking,
+          allowedTools,
+          cancelSignal,
+          contextMessages,
+          maxRounds: MAX_TOOL_ROUNDS,
+          forcePi: !!context.onAnswer,
+          onEvent: context.onEvent,
+          async read(defer) {
+            cancelSignal?.throwIfAborted()
+            if (round >= MAX_TOOL_ROUNDS)
+              throw new Error('Tool round limit exceeded')
+            if (!currentReader && context.open) {
+              const first = await context.open()
+              currentReader = first.reader
+              currentMessages = [...first.messages]
+              context.ready?.resolve()
+            }
+            if (!currentReader) throw new Error('Missing model stream')
+            if (round > 0) {
+              currentMessages = fitTools(
+                currentMessages,
+                toolDefinitions,
+                model,
+                enableThinking
+              )
+              const { reader: nextReader } = await openModel(
+                apiKey,
+                {
+                  model,
 
-          round++
-          console.log(`[Stream] === 第 ${round} 轮 ===`)
+                  enableThinking,
+                  thinkingBudget,
+                  tools:
+                    toolDefinitions.length > 0 ? toolDefinitions : undefined,
+                  signal: cancelSignal,
+                },
+                currentMessages
+              )
+              currentReader = nextReader
+            }
+            round++
+            const response = await consumeAIResponse(
+              currentReader,
+              writer,
+              cancelSignal,
+              allowedTools.length ? (defer ? 'defer' : true) : false,
+              toolContext,
+              allowedToolNames
+            )
+            const {
+              thinkingContent: roundThinking,
+              answerContent: roundAnswer,
+              usage: roundUsage,
+              toolCalls: roundToolCalls,
+            } = response
+            // 多轮 Token 用量累加（每轮请求都会产生 usage）
+            if (roundUsage && roundUsage.totalTokens > 0) {
+              totalUsage.inputTokens += roundUsage.inputTokens
+              totalUsage.outputTokens += roundUsage.outputTokens
+              totalUsage.totalTokens += roundUsage.totalTokens
+            }
 
-          // 读取 AI 响应，同时启动工具执行
-          const {
-            thinkingContent: roundThinking,
-            answerContent: roundAnswer,
-            toolCalls: roundToolCalls,
-            toolPromises,
-            usage: roundUsage,
-          } = await consumeAIResponse(
-            currentReader,
-            writer,
-            cancelSignal,
-            true,
-            toolContext,
-            allowedToolNames
-          )
+            thinkingContent += roundThinking
+            // 每轮都记最后一个有内容的回答：这样"轮次跑满上限退出"时也不会落库空内容
+            // （只有无工具调用那条分支赋值的话，跑满 5 轮会把已经流给前端的正文丢掉）
+            finalAnswerContent = pickPersistedAnswer(
+              finalAnswerContent,
+              roundAnswer
+            )
 
-          // 多轮 Token 用量累加（每轮请求都会产生 usage）
-          if (roundUsage && roundUsage.totalTokens > 0) {
-            totalUsage ??= { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
-            totalUsage.inputTokens += roundUsage.inputTokens
-            totalUsage.outputTokens += roundUsage.outputTokens
-            totalUsage.totalTokens += roundUsage.totalTokens
-          }
+            allToolCalls.push(...roundToolCalls)
+            if (defer)
+              for (const call of roundToolCalls) writer.sendToolCall(call)
+            return response
+          },
+          execute: (call) =>
+            startToolExecution(
+              call,
+              writer,
+              cancelSignal,
+              toolContext,
+              allowedToolNames,
+              context.onAnswer ? allowedTools : undefined
+            ),
+          finish(
+            { answerContent: roundAnswer, toolCalls: roundToolCalls },
+            toolResults
+          ) {
+            // 发送工具结果
+            for (const result of toolResults) {
+              writer.sendToolResult(result)
+              allToolResults.push({
+                toolCallId: result.toolCallId,
+                name: result.name,
+                result: {
+                  success: result.success,
+                  cancelled: result.cancelled,
+                  ...parseJSON(result.content),
+                },
+              })
+            }
 
-          thinkingContent += roundThinking
-          // 每轮都记最后一个有内容的回答：这样"轮次跑满上限退出"时也不会落库空内容
-          // （只有无工具调用那条分支赋值的话，跑满 5 轮会把已经流给前端的正文丢掉）
-          finalAnswerContent = pickPersistedAnswer(
-            finalAnswerContent,
-            roundAnswer
-          )
-          console.log(
-            `[Stream] AI 返回: answer=${roundAnswer.length}字, tools=${roundToolCalls.length}个`
-          )
-
-          // 没有工具调用，结束
-          if (roundToolCalls.length === 0) {
-            break
-          }
-
-          allToolCalls.push(...roundToolCalls)
-
-          // 等待所有工具完成
-          console.log('[Stream] 等待工具完成...')
-          const toolResults = await Promise.all(toolPromises)
-          console.log('[Stream] 工具全部完成')
-
-          // 发送工具结果
-          for (const result of toolResults) {
-            writer.sendToolResult(result)
-            allToolResults.push({
-              toolCallId: result.toolCallId,
-              name: result.name,
-              result: {
-                success: result.success,
-                cancelled: result.cancelled,
-                ...parseJSON(result.content),
+            // 构建下一轮消息
+            const toolMessages = formatToolMessages(toolResults)
+            currentMessages = [
+              ...currentMessages,
+              {
+                role: 'assistant',
+                content: roundAnswer || null,
+                tool_calls: roundToolCalls,
               },
-            })
-          }
-
-          // 构建下一轮消息
-          const toolMessages = formatToolMessages(toolResults)
-          currentMessages = [
-            ...currentMessages,
-            {
-              role: 'assistant',
-              content: roundAnswer || null,
-              tool_calls: roundToolCalls,
-            },
-            ...(toolMessages as ChatMessage[]),
-          ]
-
-          // 发起下一轮 AI 请求
-          // 注意：这里必须继续用本次请求允许的 tools，不能换成 toolRegistry.getToolDefinitions()，
-          // 否则关闭「私有知识库」的用户在第 2 轮又会被重新暴露 knowledge_search。
-          console.log('[Stream] 发起下一轮 AI 请求')
-          const { reader: nextReader } = await createChatCompletion(apiKey, {
-            model,
-            messages: currentMessages as Array<{
-              role: 'system' | 'user' | 'assistant'
-              content: string
-            }>,
-            enableThinking,
-            thinkingBudget,
-            tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
-            signal: cancelSignal,
-          })
-          currentReader = nextReader
-        }
-
+              ...(toolMessages as ChatMessage[]),
+            ]
+          },
+        })
+        if (cancelSignal?.aborted) context.ready?.reject(cancelSignal.reason)
         // 用户取消：不持久化、不发送 complete，直接静默关闭
         if (cancelSignal?.aborted) {
           console.log('[Stream] 用户取消，流结束')
@@ -668,16 +715,17 @@ export function createSSEStreamWithTools(
         )
 
         // 保存消息
-        await persistMessage(messageId, conversationId, userId, {
-          thinkingContent,
-          answerContent: contentWithImages,
-          toolCallsData: allToolCalls.length > 0 ? allToolCalls : null,
-          toolResultsData: allToolResults.length > 0 ? allToolResults : null,
-        })
+        if (context.onAnswer) context.onAnswer(contentWithImages)
+        else
+          await persistMessage(messageId, conversationId, userId, {
+            thinkingContent,
+            answerContent: contentWithImages,
+            toolCallsData: allToolCalls.length > 0 ? allToolCalls : null,
+            toolResultsData: allToolResults.length > 0 ? allToolResults : null,
+          })
 
         // Token 用量透传给前端（多轮累加）
-        if (totalUsage && totalUsage.totalTokens > 0)
-          writer.sendUsage(totalUsage)
+        if (totalUsage.totalTokens > 0) writer.sendUsage(totalUsage)
 
         // 估算值 vs 实测值：多轮时实测值是每轮累加的，故只比首轮的输入量没有意义，
         // 这里记录"估算 vs 实测输入合计"，用于事后校准估算器的系数。
@@ -687,12 +735,10 @@ export function createSSEStreamWithTools(
         writer.close()
         console.log('[Stream] 完成')
       } catch (error) {
-        // 用户取消导致的 AbortError：静默结束（客户端已断开，前端自行保存了部分内容）
-        if (
-          cancelSignal?.aborted ||
-          (error instanceof Error && error.name === 'AbortError')
-        ) {
-          console.log('[Stream] 流被取消（AbortError）')
+        context.ready?.reject(error)
+        context.onEvent?.({ type: 'error', error })
+        if (cancelSignal?.aborted) {
+          writer.close()
           return
         }
         console.error('[Stream] 错误:', error)
