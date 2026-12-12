@@ -22,6 +22,7 @@ export default function Workspace() {
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [custom, setCustom] = useState<string[]>([])
+  const [local, setLocal] = useState({ browser: false, computer: false })
   const [mcp, setMcp] = useState(false)
   const [detail, setDetail] = useState<Session | null>(null)
   const session = detail?.id === id ? detail : null
@@ -66,6 +67,7 @@ export default function Workspace() {
           setDetail(current)
           setCustom(data.customSkills)
           setMcp(data.mcp)
+          setLocal(data.local)
           if (id && !current) {
             select('')
             setGoal('')
@@ -74,7 +76,12 @@ export default function Workspace() {
           }
           if (loaded.current !== id) {
             const saved = current?.jobs[0]?.config ?? initial
-            setConfig({ ...saved, mcp: saved.mcp && data.mcp })
+            setConfig({
+              ...saved,
+              browser: false,
+              computer: false,
+              mcp: saved.mcp && data.mcp,
+            })
             loaded.current = id
           }
           active =
@@ -312,14 +319,20 @@ export default function Workspace() {
                     ['web', '联网搜索'],
                     ['knowledge', '私有知识库'],
                     ['mcp', 'MCP 工具'],
+                    ['browser', 'Browser Use'],
+                    ['computer', 'Computer Use'],
                   ] as const
                 ).map(([key, label]) => (
                   <label key={key} className="flex items-center gap-2">
                     <input
                       className="accent-teal-600"
                       type="checkbox"
-                      disabled={key === 'mcp' && !mcp}
-                      checked={config[key]}
+                      disabled={
+                        key === 'browser' || key === 'computer'
+                          ? !local[key]
+                          : key === 'mcp' && !mcp
+                      }
+                      checked={!!config[key]}
                       onChange={(e) =>
                         setConfig({ ...config, [key]: e.target.checked })
                       }
@@ -332,6 +345,8 @@ export default function Workspace() {
                 {config.team
                   ? '规划 → 执行 → 复核 → 交付，至少调用模型四次。'
                   : '单个执行 Agent。'}{' '}
+                {(config.browser || config.computer) &&
+                  '请在 Worker 本机终端逐次确认操作。'}
                 仅执行阶段可调用勾选的工具。外部工具可能收到任务和会话资料。
               </p>
               <button

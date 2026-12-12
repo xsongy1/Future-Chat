@@ -34,3 +34,32 @@ pnpm dev
 ## 验证
 
 `pnpm exec vitest run` 运行单元测试。使用 `node --env-file=.env --import tsx scripts/verify-agent.ts` 在本机 PostgreSQL 随机临时 schema 内验证迁移、四步协作、用户过滤和中断恢复，测试后清理自身 schema。默认模拟模型响应。附加 `--live` 会向 SiliconFlow 发送合成任务并产生 API 费用。
+
+## 本机 Browser Use / Computer Use
+
+在可信 Windows 个人工作站上用交互式终端运行单个 `pnpm agent:worker`。操作发生在 Worker 所在机器，无法通过服务器直接控制访客电脑。Web 与 Worker 使用相同的本机配置。没有绑定用户时两个开关默认禁用。不要在共享主机启用桌面控制。
+
+```dotenv
+AGENT_LOCAL_USER_ID=替换成当前账户的数据库用户ID
+AGENT_BROWSER_ORIGINS=https://example.org,https://example.com
+AGENT_DSH_NODE=C:/Users/你的用户名/AppData/Local/Future-Chat/dsh-runtime/node_modules/node-win-x64/bin/node.exe
+AGENT_DSH_CLI=C:/Users/你的用户名/AppData/Local/Future-Chat/dsh-0.3/node_modules/@deepseek-ai/dsh/lib/bin.js
+```
+
+每项能力可独立启用。上述 HTTPS 地址是示例，设置为需要使用的确切来源，不带路径或尾部斜线。重启 Web 和 Worker 后在工作空间选择对应能力。普通 HTTP MCP 开关独立于本机工具。每个任务的执行阶段复用连接，退出即关闭并清理临时目录。重试时重新建立连接，不会恢复先前页面。
+
+- Browser Use 使用项目锁定的 Playwright MCP，在 Windows 上启动隔离的无头 Edge，其他系统使用 Chrome。支持导航、读取结构、点击、表单和按键，未开放任意脚本、文件上传和登录配置复用。来源过滤不能替代操作系统网络隔离。
+- Computer Use 复用 DeepSeek Harness 的 cua-mcp profile。仅需浏览器时不必安装 DSH。以下 PowerShell 命令单独安装 DSH，与 Web 项目依赖分离。
+
+```powershell
+# DSH 要求 Node ^24.22.3 或 >=26.13.1。Windows x64 可单独安装。
+npm install --prefix "$env:LOCALAPPDATA/Future-Chat/dsh-runtime" --ignore-scripts --save-exact node-win-x64@24.22.3
+$env:AGENT_DSH_NODE="$env:LOCALAPPDATA/Future-Chat/dsh-runtime/node_modules/node-win-x64/bin/node.exe"
+npm install --prefix "$env:LOCALAPPDATA/Future-Chat/dsh-0.3" --ignore-scripts --save-exact @deepseek-ai/dsh@0.3.0-alpha.1
+$env:AGENT_DSH_CLI="$env:LOCALAPPDATA/Future-Chat/dsh-0.3/node_modules/@deepseek-ai/dsh/lib/bin.js"
+node --import tsx scripts/verify-local-mcp.ts
+```
+
+验证脚本列出工具并检查导航拒绝路径，不操作桌面。请将实际绝对路径写入本地环境配置。当前适配文本和可访问性树，图片块不会发送给模型。
+
+除读取 CUA 帮助外，本机每次工具调用都要求在 Worker 终端核对参数并输入 YES，90 秒无响应则拒绝。DSH 还会单独询问是否允许当前任务访问指定应用，不接受永久授权。一次 cua_run_code 可能包含多步操作，批准前需检查整段代码。网页和桌面内容可能经模型服务处理，请避免在敏感页面或包含秘密的窗口使用。取消任务不能撤回已完成的操作。

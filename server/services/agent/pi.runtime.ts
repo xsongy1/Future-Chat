@@ -53,7 +53,13 @@ export async function runPi(input: ChatRuntimeInput) {
   await runAgentLoop(
     [{ role: 'user', content: last?.content ?? '', timestamp: Date.now() }],
     { messages: [], tools },
-    { model, convertToLlm: (messages) => messages, toolExecution: 'parallel' },
+    {
+      model,
+      convertToLlm: (messages) => messages,
+      toolExecution: tools.some((t) => /^(browser_|cua_)/.test(t.name))
+        ? 'sequential'
+        : 'parallel',
+    },
     async (event) => {
       const update = lifecycle(event)
       if (update) input.onEvent?.(update)

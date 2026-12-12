@@ -1,3 +1,5 @@
+import { localTools, type Scope } from './local-mcp'
+import { permitted } from './local-policy'
 import type { Tool } from '../tools'
 import { ensureToolsReady, toolRegistry } from '../tools'
 import type { Config } from '@/shared/agents'
@@ -19,7 +21,13 @@ export function mcpConfig() {
   return { url, names }
 }
 
-export async function extensions(config: Config, signal: AbortSignal) {
+export async function extensions(
+  config: Config,
+  signal: AbortSignal,
+  scope?: Scope
+) {
+  if (!permitted(config, scope?.userId ?? ''))
+    throw new Error('Local tools not authorized')
   if (config.web || config.knowledge) await ensureToolsReady()
   const tools: Tool[] = []
   for (const [enabled, name] of [
@@ -50,6 +58,7 @@ export async function extensions(config: Config, signal: AbortSignal) {
       }
     }
     const client = await connect()
+    scope?.cleanup(() => client.close())
     try {
       const list = await client.listTools(undefined, { signal, timeout: 15000 })
       for (const tool of list.tools) {
@@ -64,7 +73,7 @@ export async function extensions(config: Config, signal: AbortSignal) {
           description: tool.description ?? tool.name,
           parameters: tool.inputSchema as Tool['parameters'],
           async execute(args, abort) {
-            const connection = await connect()
+            const connection = scope ? client : await connect()
             try {
               const response = await connection.callTool(
                 { name: tool.name, arguments: args },
@@ -74,7 +83,7 @@ export async function extensions(config: Config, signal: AbortSignal) {
               if (response.isError) throw new Error('MCP tool failed')
               return JSON.stringify(response.content).slice(0, 12000)
             } finally {
-              await connection.close()
+              if (!scope) await connection.close()
             }
           },
         })
@@ -82,8 +91,38 @@ export async function extensions(config: Config, signal: AbortSignal) {
       if (!tools.some((t) => t.name.startsWith('mcp_')))
         throw new Error('No approved tools')
     } finally {
-      await client.close()
+      if (!scope) await client.close()
     }
   }
+  if (scope) {
+    for (const kind of ['browser', 'computer'] as const)
+      if (config[kind]) {
+        if (!process.stdin.isTTY || !process.stdout.isTTY)
+          throw new Error('Local terminal required')
+        tools.push(...(await localTools(kind, scope, signal)))
+      }
+  }
   return tools
+}
+
+export async function withTools<T>(
+  config: Config,
+  signal: AbortSignal,
+  userId: string,
+  jobId: string,
+  run: (tools: Tool[]) => Promise<T>
+) {
+  const cleanup: Array<() => Promise<void>> = []
+  try {
+    return await run(
+      await extensions(config, signal, {
+        userId,
+        jobId,
+        cleanup: (fn) => cleanup.push(fn),
+      })
+    )
+  } finally {
+    for (const close of cleanup.reverse())
+      await close().catch(() => console.warn('MCP cleanup failed', jobId))
+  }
 }

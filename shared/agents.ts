@@ -14,6 +14,8 @@ export const configSchema = z
     web: z.boolean(),
     knowledge: z.boolean(),
     mcp: z.boolean(),
+    browser: z.boolean().optional(),
+    computer: z.boolean().optional(),
   })
   .strict()
 export const stepSchema = z.object({

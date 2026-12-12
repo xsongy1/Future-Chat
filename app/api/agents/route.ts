@@ -1,3 +1,4 @@
+import { capabilities, permitted } from '@/server/services/agent/local-policy'
 import { skillCatalog } from '@/server/services/agent/skills'
 import { getCurrentUserId } from '@/server/auth/utils'
 import { prisma } from '@/server/db/client'
@@ -75,6 +76,7 @@ export async function GET(req: Request) {
     {
       sessions,
       session,
+      local: capabilities(userId),
       customSkills: [...(await skillCatalog()).keys()].filter((k) =>
         k.startsWith('custom:')
       ),
@@ -92,6 +94,7 @@ export async function POST(req: Request) {
   if (!parsed.success) return fail(400)
   const a = parsed.data
   if (a.type === 'start') {
+    if (!permitted(a.config, userId)) return fail(403)
     if (!(await skillCatalog()).has(a.config.skill)) return fail(400)
     if (!a.sessionId) {
       const session = await prisma.agentSession.create({
