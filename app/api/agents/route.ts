@@ -3,7 +3,7 @@ import { capabilities, permitted } from '@/server/services/agent/local-policy'
 import { skillCatalog } from '@/server/services/agent/skills'
 import { getCurrentUserId } from '@/server/auth/utils'
 import { prisma } from '@/server/db/client'
-import { configSchema } from '@/shared/agents'
+import { configSchema, initial } from '@/shared/agents'
 import { z } from 'zod'
 const id = z.string().min(1).max(100)
 const action = z.discriminatedUnion('type', [
@@ -11,7 +11,7 @@ const action = z.discriminatedUnion('type', [
     type: z.literal('start'),
     sessionId: id.optional(),
     goal: z.string().trim().min(1).max(4000),
-    config: configSchema,
+    config: configSchema.omit({ autonomous: true }).optional(),
   }),
   z.object({ type: z.literal('memory'), id, memory: z.string().max(2000) }),
   z.object({ type: z.enum(['cancel', 'retry', 'delete']), id }),
@@ -81,11 +81,6 @@ export async function GET(req: Request) {
       sessions,
       session,
       worker: await workerState(),
-      local: capabilities(userId),
-      customSkills: [...(await skillCatalog()).keys()].filter((k) =>
-        k.startsWith('custom:')
-      ),
-      mcp: !!(process.env.AGENT_MCP_URL && process.env.AGENT_MCP_READ_TOOLS),
     },
     { headers }
   )
@@ -99,30 +94,40 @@ export async function POST(req: Request) {
   if (!parsed.success) return fail(400)
   const a = parsed.data
   if (a.type === 'start') {
-    if (!permitted(a.config, userId)) return fail(403)
     const worker = await workerState()
+    const local = capabilities(userId)
+    const config = a.config ?? {
+      ...initial,
+      autonomous: true,
+      web: !!process.env.TAVILY_API_KEY,
+      knowledge: true,
+      mcp: !!(process.env.AGENT_MCP_URL && process.env.AGENT_MCP_READ_TOOLS),
+      browser: worker.interactive && local.browser,
+      computer: worker.interactive && local.computer,
+    }
+    if (!permitted(config, userId)) return fail(403)
     if (!worker.online)
       return Response.json(
         { error: 'Worker 离线，任务尚未提交。请启动 pnpm agent:worker。' },
         { status: 503 }
       )
-    if ((a.config.browser || a.config.computer) && !worker.interactive)
+    if ((config.browser || config.computer) && !worker.interactive)
       return Response.json(
         { error: '本机操作需要交互式 Worker 终端。' },
         { status: 409 }
       )
     if (
-      a.config.mcp &&
+      config.mcp &&
       !(process.env.AGENT_MCP_URL && process.env.AGENT_MCP_READ_TOOLS)
     )
       return fail(400)
-    if (!(await skillCatalog()).has(a.config.skill)) return fail(400)
+    if (a.config && !(await skillCatalog()).has(config.skill)) return fail(400)
     if (!a.sessionId) {
       const session = await prisma.agentSession.create({
         data: {
           userId,
           title: Array.from(a.goal).slice(0, 40).join(''),
-          jobs: { create: { goal: a.goal, config: a.config } },
+          jobs: { create: { goal: a.goal, config } },
         },
         select: { id: true, jobs: { select: { id: true } } },
       })
@@ -133,7 +138,7 @@ export async function POST(req: Request) {
     })
     if (!session) return fail(404)
     const job = await prisma.agentJob.create({
-      data: { sessionId: session.id, goal: a.goal, config: a.config },
+      data: { sessionId: session.id, goal: a.goal, config },
     })
     return Response.json({ sessionId: session.id, jobId: job.id })
   }

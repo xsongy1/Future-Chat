@@ -13,6 +13,7 @@ export const configSchema = z
       .regex(/^(natural|report|concise|checklist|custom:[a-zA-Z0-9_-]{1,48})$/),
     team: z.boolean(),
     auto: z.boolean().optional(),
+    autonomous: z.boolean().optional(),
     web: z.boolean(),
     knowledge: z.boolean(),
     mcp: z.boolean(),

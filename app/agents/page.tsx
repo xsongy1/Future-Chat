@@ -5,7 +5,7 @@ import type { WorkerState } from '@/shared/agents'
 import Link from 'next/link'
 import { useEffect, useState, useRef } from 'react'
 import { ArrowLeft, ArrowUp, Layers, Plus, Trash2 } from 'lucide-react'
-import { busy, initial, type Config, type Session } from '@/shared/agents'
+import { busy, type Session } from '@/shared/agents'
 
 const status: Record<string, string> = {
   queued: '排队中',
@@ -21,13 +21,9 @@ export default function Workspace() {
   const [worker, setWorker] = useState<WorkerState | null>(null)
   const [sessions, setSessions] = useState<Pick<Session, 'id' | 'title'>[]>([])
   const [id, select] = useState('')
-  const [config, setConfig] = useState(initial)
   const [goal, setGoal] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [custom, setCustom] = useState<string[]>([])
-  const [local, setLocal] = useState({ browser: false, computer: false })
-  const [mcp, setMcp] = useState(false)
   const [detail, setDetail] = useState<Session | null>(null)
   const session = detail?.id === id ? detail : null
   useEffect(() => {
@@ -35,8 +31,27 @@ export default function Workspace() {
     if (last) select(last)
   }, [])
   const [revision, reload] = useState(0)
-  const loaded = useRef('')
+  const transcript = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  const input = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    follow.current = true
+  }, [id])
+  useEffect(() => {
+    const pane = transcript.current
+    if (pane && follow.current) pane.scrollTop = pane.scrollHeight
+  }, [session])
+  useEffect(() => {
+    if (!saving) input.current?.focus({ preventScroll: true })
+  }, [saving, id])
   const [loadError, setLoadError] = useState('')
+  const canSend =
+    !!goal.trim() &&
+    !saving &&
+    worker?.online &&
+    !loadError &&
+    (!id || !!session)
+
   useEffect(() => {
     const controller = new AbortController()
     const signal = controller.signal
@@ -115,29 +130,18 @@ export default function Workspace() {
           setWorker(data.worker)
           setSessions(data.sessions)
           setDetail(current)
-          setCustom(data.customSkills)
-          setMcp(data.mcp)
-          setLocal(data.local)
+
           if (id && !current) {
             select('')
             setGoal('')
-            setConfig(initial)
+
             return
           }
           const url = new URL(window.location.href)
           if (id) url.searchParams.set('session', id)
           else url.searchParams.delete('session')
           window.history.replaceState(null, '', url)
-          if (loaded.current !== id) {
-            const saved = current?.jobs[0]?.config ?? initial
-            setConfig({
-              ...saved,
-              browser: false,
-              computer: false,
-              mcp: saved.mcp && data.mcp,
-            })
-            loaded.current = id
-          }
+
           active =
             current?.jobs.filter((j) => busy(j.status)).map((j) => j.id) ?? []
         } else {
@@ -225,10 +229,14 @@ export default function Workspace() {
       }
       const result = await res.json()
       if (type === 'start') {
+        follow.current = true
         select(result.sessionId)
         setGoal('')
       }
-      if (type === 'delete') select('')
+      if (type === 'delete') {
+        select('')
+        setGoal('')
+      }
       reload((v) => v + 1)
     } catch {
       setError('请求失败，请刷新确认任务状态')
@@ -237,8 +245,8 @@ export default function Workspace() {
     }
   }
   return (
-    <main className="min-h-screen bg-muted/40 text-foreground">
-      <header className="flex items-center gap-6 border-b bg-background px-6 py-4">
+    <main className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+      <header className="flex shrink-0 items-center gap-3 border-b px-4 py-3 md:gap-6">
         <Link href="/chat" className="flex items-center gap-2 text-sm">
           <ArrowLeft size={16} />
           聊天
@@ -258,25 +266,27 @@ export default function Workspace() {
           {worker === null
             ? '检查执行服务…'
             : worker.online
-              ? 'Worker 在线'
-              : 'Worker 离线'}
+              ? '已连接'
+              : '服务离线'}
         </span>
       </header>
-      <div className="mx-auto grid max-w-7xl gap-6 p-5 md:grid-cols-[240px_minmax(0,1fr)]">
-        <aside className="space-y-2">
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <aside className="flex shrink-0 gap-2 border-b bg-muted/30 p-3 md:block md:w-60 md:space-y-2 md:overflow-auto md:border-b-0 md:border-r">
           <button
             disabled={saving}
             onClick={() => {
               select('')
-              setConfig(initial)
+              setError('')
               setGoal('')
             }}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border bg-background p-3 text-sm font-medium"
+            className="flex shrink-0 items-center justify-center gap-2 rounded-xl border bg-background p-3 text-sm font-medium md:w-full"
           >
             <Plus size={16} />
             新建会话
           </button>
-          <p className="px-2 pt-4 text-xs text-muted-foreground">最近会话</p>
+          <p className="hidden px-2 pt-4 text-xs text-muted-foreground md:block">
+            最近会话
+          </p>
           <div className="flex gap-1 overflow-auto md:block md:max-h-[68vh]">
             {sessions.map((s) => (
               <button
@@ -299,7 +309,7 @@ export default function Workspace() {
             ))}
           </div>
         </aside>
-        <section className="min-w-0 space-y-5">
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col px-4 pt-3 md:px-8">
           {worker && !worker.online && (
             <div
               role="alert"
@@ -321,320 +331,230 @@ export default function Workspace() {
               {error || loadError}
             </p>
           )}
-          <div className="flex items-center justify-between gap-4">
-            <h2 className="truncate text-xl font-semibold">
-              {session?.title || '准备一个新任务'}
-            </h2>
-            {session && (
+
+          {session && (
+            <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-4 border-b pb-3">
+              <h2 className="truncate font-medium">{session.title}</h2>
               <button
+                className="text-muted-foreground"
                 title="删除会话"
                 onClick={() =>
-                  confirm('删除此会话、记忆及所有任务？') &&
-                  act('delete', { id })
+                  confirm('删除此会话、记忆和任务？') && act('delete', { id })
                 }
               >
                 <Trash2 size={16} />
               </button>
+            </div>
+          )}
+          <div className="mx-auto w-full max-w-3xl shrink-0">
+            {session && (
+              <details key={id} className="py-2 text-xs text-muted-foreground">
+                <summary className="cursor-pointer">
+                  会话记忆 · {session.memory ? '已设置' : '未设置'}
+                </summary>
+                <form
+                  className="mt-3 space-y-2"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    void act('memory', {
+                      id,
+                      memory: new FormData(e.currentTarget).get('memory'),
+                    })
+                  }}
+                >
+                  <textarea
+                    className={field}
+                    name="memory"
+                    maxLength={2000}
+                    defaultValue={session.memory}
+                    placeholder="后续任务共享的偏好或背景，清空后保存即可删除"
+                  />
+                  <button className="text-teal-600">保存记忆</button>
+                </form>
+              </details>
             )}
           </div>
-          {session && (
-            <details
-              key={id}
-              className="rounded-xl border bg-background p-4 text-sm"
-            >
-              <summary className="cursor-pointer">
-                会话记忆 · {session.memory ? '已设置' : '未设置'}
-              </summary>
-              <form
-                className="mt-3 space-y-2"
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  void act('memory', {
-                    id,
-                    memory: new FormData(e.currentTarget).get('memory'),
-                  })
-                }}
-              >
-                <textarea
-                  className={field}
-                  name="memory"
-                  maxLength={2000}
-                  defaultValue={session.memory}
-                  placeholder="后续任务共享的偏好或背景，清空后保存即可删除"
-                />
-                <button className="text-teal-600">保存记忆</button>
-              </form>
-            </details>
+          {!id && (
+            <div className="mt-auto pb-7 text-center">
+              <Layers className="mx-auto mb-5 text-teal-600" size={30} />
+              <h2 className="text-2xl font-semibold tracking-tight md:text-3xl">
+                今天想完成什么？
+              </h2>
+              <p className="mt-3 text-sm text-muted-foreground">
+                直接说目标，我会按需查资料、调用工具和复核结果。
+              </p>
+            </div>
           )}
-          <form
-            className="space-y-4 rounded-2xl border bg-background p-5 shadow-sm"
-            onSubmit={(e) => {
-              e.preventDefault()
-              void act('start', { sessionId: id || undefined, goal, config })
-            }}
-          >
-            <fieldset
-              disabled={saving || (!!id && !session)}
-              className="space-y-4"
+          {id && (
+            <div
+              ref={transcript}
+              onScroll={(e) => {
+                const p = e.currentTarget
+                follow.current =
+                  p.scrollHeight - p.scrollTop - p.clientHeight < 80
+              }}
+              className="min-h-0 flex-1 overflow-y-auto"
             >
-              <div className="flex flex-wrap gap-3">
-                <label className="grow text-sm">
-                  角色
-                  <input
-                    className={field + ' mt-1'}
-                    required
-                    maxLength={500}
-                    value={config.role}
-                    onChange={(e) =>
-                      setConfig({ ...config, role: e.target.value })
-                    }
-                  />
-                </label>
-                <label className="text-sm">
-                  技能
-                  <select
-                    className={field + ' mt-1'}
-                    value={config.skill}
-                    onChange={(e) =>
-                      setConfig({
-                        ...config,
-                        skill: e.target.value as Config['skill'],
-                      })
-                    }
-                  >
-                    <option value="natural">自然回答</option>
-                    <option value="report">撰写报告</option>
-                    <option value="concise">提炼要点</option>
-                    <option value="checklist">执行清单</option>
-                    {custom.map((k) => (
-                      <option key={k} value={k}>
-                        {k.slice(7)}
-                      </option>
-                    ))}{' '}
-                  </select>
-                </label>
+              <div className="mx-auto max-w-3xl space-y-9 py-5">
+                {!session && !loadError && (
+                  <p className="text-sm text-muted-foreground">正在打开会话…</p>
+                )}
+                {session?.jobs
+                  .slice()
+                  .reverse()
+                  .map((job) => {
+                    const last = job.steps.at(-1)
+                    const answer = job.status === 'done' ? last : undefined
+                    const process = answer ? job.steps.slice(0, -1) : job.steps
+                    const names = [
+                      ...job.steps.flatMap((s) => s.tools),
+                      ...(job.progress?.tools ?? []),
+                    ]
+                    return (
+                      <article key={job.id} className="space-y-4">
+                        <p className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm bg-muted px-4 py-3 text-[15px]">
+                          {job.goal}
+                        </p>
+                        <div className="flex items-center gap-2 text-sm">
+                          <Layers size={16} className="text-teal-600" />
+                          <strong>Future</strong>
+                          <span
+                            role="status"
+                            className="truncate text-xs text-muted-foreground"
+                          >
+                            {job.status === 'running'
+                              ? [
+                                  job.progress?.role,
+                                  job.progress?.activity || '正在处理',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')
+                              : job.status === 'queued' && !worker?.online
+                                ? '等待服务启动'
+                                : job.status === 'done'
+                                  ? ''
+                                  : status[job.status]}
+                          </span>
+                          {job.status !== 'done' && (
+                            <button
+                              className="ml-auto shrink-0 rounded-lg border px-3 py-1 text-xs"
+                              disabled={
+                                saving || (!busy(job.status) && !worker?.online)
+                              }
+                              onClick={() =>
+                                act(busy(job.status) ? 'cancel' : 'retry', {
+                                  id: job.id,
+                                })
+                              }
+                            >
+                              {busy(job.status) ? '停止' : '继续执行'}
+                            </button>
+                          )}
+                        </div>
+                        {(names.length > 0 || process.length > 0) && (
+                          <details className="rounded-xl bg-muted/40 p-3 text-sm text-muted-foreground">
+                            <summary className="cursor-pointer">
+                              执行记录
+                              {names.length
+                                ? ' · ' + names.length + ' 次调用'
+                                : ''}
+                            </summary>
+                            <p className="mt-2 break-words">
+                              {names.join(' → ')}
+                            </p>
+                            {process.map((step) => (
+                              <div className="mt-3" key={step.role}>
+                                <strong>{step.role}</strong>
+                                <p className="whitespace-pre-wrap break-words">
+                                  {step.output}
+                                </p>
+                              </div>
+                            ))}
+                          </details>
+                        )}
+                        {job.progress?.error && (
+                          <p role="alert" className="text-sm text-red-600">
+                            {job.progress.error}
+                          </p>
+                        )}
+                        {job.status === 'running' && (
+                          <p className="whitespace-pre-wrap break-words text-[15px] leading-7">
+                            {job.progress?.preview}
+                            <span className="ml-1 inline-block h-4 w-1 animate-pulse bg-teal-600" />
+                          </p>
+                        )}
+                        {answer && (
+                          <div className="prose prose-sm max-w-none break-words leading-7 dark:prose-invert [&_pre]:overflow-auto">
+                            <Markdown
+                              remarkPlugins={[remarkGfm]}
+                              skipHtml
+                              components={{ img: () => null }}
+                            >
+                              {answer.output}
+                            </Markdown>
+                          </div>
+                        )}
+                      </article>
+                    )
+                  })}
               </div>
+            </div>
+          )}
+          <div
+            className={
+              'mx-auto w-full max-w-3xl shrink-0 py-3 ' + (!id ? 'mb-auto' : '')
+            }
+          >
+            <form
+              className="rounded-3xl border bg-background p-3 shadow-sm transition focus-within:border-teal-600/60 focus-within:shadow-md"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (canSend)
+                  void act('start', { sessionId: id || undefined, goal })
+              }}
+            >
               <textarea
-                required
-                className={field}
-                rows={4}
+                ref={input}
+                aria-label="发送消息"
                 maxLength={4000}
                 value={goal}
+                disabled={saving}
+                rows={id ? 2 : 3}
                 onChange={(e) => setGoal(e.target.value)}
                 onKeyDown={(e) => {
                   if (
                     e.key === 'Enter' &&
-                    (e.ctrlKey || e.metaKey) &&
+                    !e.shiftKey &&
                     !e.nativeEvent.isComposing
                   ) {
                     e.preventDefault()
-                    const form = e.currentTarget.form
-                    form
-                      ?.querySelector<HTMLButtonElement>('button[type=submit]')
-                      ?.click()
+                    if (canSend) e.currentTarget.form?.requestSubmit()
                   }
                 }}
                 placeholder={
-                  session
-                    ? '继续追问，会参考本会话最近的任务…（Ctrl / ⌘ + Enter）'
-                    : '描述目标、约束和期望的交付物…（Ctrl / ⌘ + Enter）'
+                  id
+                    ? '继续追问，或交代新的任务…'
+                    : '输入问题或描述你想完成的任务…'
                 }
+                className="block max-h-48 w-full resize-none bg-transparent px-2 py-1 text-[15px] leading-6 outline-none"
               />
-              <div className="flex flex-wrap gap-1 rounded-xl bg-muted p-1">
-                {(
-                  [
-                    ['auto', '自动'],
-                    ['solo', '单人执行'],
-                    ['team', '团队协作'],
-                  ] as const
-                ).map(([mode, label]) => {
-                  const selected =
-                    (config.team ? 'team' : config.auto ? 'auto' : 'solo') ===
-                    mode
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() =>
-                        setConfig({
-                          ...config,
-                          team: mode === 'team',
-                          auto: mode === 'auto',
-                        })
-                      }
-                      className={
-                        'flex-1 rounded-lg px-2 py-2 text-sm ' +
-                        (selected
-                          ? 'bg-background font-medium shadow-sm'
-                          : 'text-muted-foreground')
-                      }
-                    >
-                      {label}
-                    </button>
-                  )
-                })}
-              </div>
-              <div className="flex flex-wrap gap-4 text-sm">
-                {(
-                  [
-                    ['web', '联网搜索'],
-                    ['knowledge', '私有知识库'],
-                    ['mcp', 'MCP 工具'],
-                    ['browser', 'Browser Use'],
-                    ['computer', 'Computer Use'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <label key={key} className="flex items-center gap-2">
-                    <input
-                      className="accent-teal-600"
-                      type="checkbox"
-                      disabled={
-                        key === 'browser' || key === 'computer'
-                          ? !local[key] || !worker?.interactive
-                          : key === 'mcp' && !mcp
-                      }
-                      checked={!!config[key]}
-                      onChange={(e) =>
-                        setConfig({ ...config, [key]: e.target.checked })
-                      }
-                    />
-                    {label}
-                  </label>
-                ))}
-              </div>
-              <details className="text-xs text-muted-foreground">
-                <summary className="cursor-pointer">工具连接与授权</summary>
-                <div className="mt-2 space-y-2">
-                  <p>
-                    MCP ·{' '}
-                    {mcp
-                      ? '已配置，执行时连接'
-                      : '需配置 AGENT_MCP_URL 和 AGENT_MCP_READ_TOOLS'}
-                  </p>
-                  <p>
-                    Browser Use ·{' '}
-                    {local.browser
-                      ? '已绑定'
-                      : '需绑定 AGENT_LOCAL_USER_ID 并配置 AGENT_BROWSER_ORIGINS'}
-                  </p>
-                  <p>
-                    Computer Use ·{' '}
-                    {local.computer
-                      ? '已绑定'
-                      : '需绑定 AGENT_LOCAL_USER_ID 并配置 AGENT_DSH_CLI'}
-                  </p>
-                  <p>
-                    {worker?.interactive
-                      ? '本机操作将请求终端确认。'
-                      : '本机操作需要在交互终端启动 Worker。'}
-                  </p>
-                </div>
-              </details>
-              <p className="text-xs text-muted-foreground">
-                {config.team
-                  ? '规划 → 执行 → 复核 → 交付，至少调用模型四次。'
-                  : config.auto
-                    ? '直接处理简单任务，复杂任务可由 Agent 申请独立复核和修订。'
-                    : '单个执行 Agent。'}{' '}
-                {(config.browser || config.computer) &&
-                  '请在 Worker 本机终端逐次确认操作。'}
-                仅执行阶段可调用勾选的工具。外部工具可能收到任务和会话资料。
-              </p>
-              <button
-                type="submit"
-                disabled={
-                  saving ||
-                  !worker?.online ||
-                  !!loadError ||
-                  (!!id && !session) ||
-                  !goal.trim()
-                }
-                className="ml-auto flex items-center gap-2 rounded-xl bg-teal-700 px-5 py-3 text-sm font-medium text-white disabled:opacity-50"
-              >
-                {saving ? '提交中…' : session ? '继续对话' : '开始任务'}
-                <ArrowUp size={16} />
-              </button>
-            </fieldset>
-          </form>
-          {session?.jobs.map((job) => (
-            <article
-              key={job.id}
-              className="space-y-4 rounded-2xl border bg-background p-5"
-            >
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-teal-600">
-                  {status[job.status]} · {job.config.role}
+              <div className="flex items-center justify-between pl-2">
+                <span className="text-xs text-muted-foreground">
+                  Enter 发送 · Shift + Enter 换行
                 </span>
-                {job.status !== 'done' && (
-                  <button
-                    disabled={saving || (!busy(job.status) && !worker?.online)}
-                    onClick={() =>
-                      act(busy(job.status) ? 'cancel' : 'retry', { id: job.id })
-                    }
-                  >
-                    {busy(job.status) ? '取消' : '从已保存步骤继续'}
-                  </button>
-                )}
-              </div>
-              <h3 className="whitespace-pre-wrap break-words font-medium">
-                {job.goal}
-              </h3>
-              {job.status === 'queued' && (
-                <p className="text-sm text-muted-foreground">
-                  {worker?.online
-                    ? '等待 Worker 领取任务…'
-                    : '等待执行服务启动'}
-                </p>
-              )}
-              {job.status === 'running' && (
-                <div className="space-y-2 rounded-lg bg-muted/60 p-3">
-                  <p
-                    className="text-sm font-medium text-teal-600"
-                    role="status"
-                  >
-                    {job.progress?.role} ·{' '}
-                    {job.progress?.activity || '开始执行'}
-                  </p>
-                  {!!job.progress?.tools?.length && (
-                    <p className="text-xs text-muted-foreground">
-                      工具记录 · {job.progress.tools.join(' → ')}
-                    </p>
-                  )}
-                  {job.progress?.preview && (
-                    <p className="whitespace-pre-wrap break-words text-sm leading-7">
-                      {job.progress.preview}
-                    </p>
-                  )}
-                </div>
-              )}
-              {job.progress?.error && (
-                <p role="alert" className="text-sm text-red-600">
-                  {job.progress.error}
-                </p>
-              )}
-              {job.steps.map((s, i) => (
-                <details
-                  key={s.role}
-                  open={i === job.steps.length - 1}
-                  className="border-t pt-3 text-sm"
+                <button
+                  aria-label="发送"
+                  disabled={!canSend}
+                  className="rounded-full bg-teal-700 p-2.5 text-white transition hover:bg-teal-800 disabled:opacity-35"
                 >
-                  <summary className="cursor-pointer font-medium">
-                    {s.role} {s.tools.join(' · ')}
-                  </summary>
-                  <div className="prose prose-sm mt-3 max-w-none break-words dark:prose-invert [&_pre]:overflow-auto">
-                    <Markdown
-                      remarkPlugins={[remarkGfm]}
-                      skipHtml
-                      components={{ img: () => null }}
-                    >
-                      {s.output}
-                    </Markdown>
-                  </div>
-                </details>
-              ))}
-            </article>
-          ))}
+                  <ArrowUp size={18} />
+                </button>
+              </div>
+            </form>
+            <p className="mt-2 text-center text-xs text-muted-foreground">
+              按需联网，查询私有资料请在消息中说明。本机操作需单独确认。
+            </p>
+          </div>
         </section>
       </div>
     </main>

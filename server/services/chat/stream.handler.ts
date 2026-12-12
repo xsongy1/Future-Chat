@@ -360,6 +360,7 @@ async function startToolExecution(
     } else {
       // 其他工具：直接执行（透传执行上下文，供需要归属校验的工具使用）
       const local = localTools?.find((t) => t.name === name)
+      if (localTools && !local) throw new Error('当前任务已关闭此工具')
       const content = local?.execute
         ? await local.execute(args, signal, toolContext)
         : await toolRegistry.executeByName(name, args, signal, toolContext)
@@ -539,15 +540,17 @@ export function createSSEStreamWithTools(
 
   // 本次请求允许的工具：定义（下发给模型）与名字（执行前校验）都从它派生。
   // 关键点：多轮循环里每一轮都用这一份，而不是 toolRegistry.getToolDefinitions()。
-  const toolDefinitions: OpenAIToolDefinition[] = allowedTools.map((tool) => ({
-    type: 'function' as const,
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: tool.parameters,
-    },
-  }))
-  const allowedToolNames = new Set(allowedTools.map((tool) => tool.name))
+  const definitions = (): OpenAIToolDefinition[] =>
+    allowedTools.map((tool) => ({
+      type: 'function' as const,
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      },
+    }))
+  let allowedToolNames = new Set(allowedTools.map((tool) => tool.name))
+  const limit = context.onAnswer ? 12 : MAX_TOOL_ROUNDS
 
   return new ReadableStream({
     async start(controller) {
@@ -580,13 +583,12 @@ export function createSSEStreamWithTools(
           allowedTools,
           cancelSignal,
           contextMessages,
-          maxRounds: MAX_TOOL_ROUNDS,
+          maxRounds: limit,
           forcePi: !!context.onAnswer,
           onEvent: context.onEvent,
           async read(defer) {
             cancelSignal?.throwIfAborted()
-            if (round >= MAX_TOOL_ROUNDS)
-              throw new Error('Tool round limit exceeded')
+            if (round >= limit) throw new Error('Tool round limit exceeded')
             if (!currentReader && context.open) {
               const first = await context.open()
               currentReader = first.reader
@@ -595,6 +597,8 @@ export function createSSEStreamWithTools(
             }
             if (!currentReader) throw new Error('Missing model stream')
             if (round > 0) {
+              const toolDefinitions = definitions()
+              allowedToolNames = new Set(allowedTools.map((t) => t.name))
               currentMessages = fitTools(
                 currentMessages,
                 toolDefinitions,
@@ -701,9 +705,9 @@ export function createSSEStreamWithTools(
 
         // 轮次跑满 MAX_TOOL_ROUNDS 时走这里：没有"最后一轮无工具调用"的收尾，
         // 但 finalAnswerContent 已在每轮更新，落库的仍是最后一轮正文（不会为空）
-        if (round >= MAX_TOOL_ROUNDS) {
+        if (round >= limit) {
           console.warn(
-            `[Stream] 工具调用达到上限 ${MAX_TOOL_ROUNDS} 轮，按最后一轮回答收尾（不再继续调用工具）`
+            `[Stream] 工具调用达到上限 ${limit} 轮，按最后一轮回答收尾（不再继续调用工具）`
           )
         }
 

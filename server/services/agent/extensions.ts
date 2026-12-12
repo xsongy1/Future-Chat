@@ -1,3 +1,6 @@
+import { skillCatalog } from './skills'
+import { initial, skills } from '@/shared/agents'
+import { createWebSearchTool, createKnowledgeSearchTool } from '../tools'
 import { localTools, type Scope } from './local-mcp'
 import { permitted } from './local-policy'
 import type { Tool } from '../tools'
@@ -26,6 +29,7 @@ export async function extensions(
   signal: AbortSignal,
   scope?: Scope
 ) {
+  if (config.autonomous && scope) return automaticTools(config, signal, scope)
   if (!permitted(config, scope?.userId ?? ''))
     throw new Error('Local tools not authorized')
   if (config.web || config.knowledge) await ensureToolsReady()
@@ -127,4 +131,99 @@ export async function withTools<T>(
     for (const close of cleanup.reverse())
       await close().catch(() => console.warn('MCP cleanup failed', jobId))
   }
+}
+
+async function automaticTools(
+  config: Config,
+  signal: AbortSignal,
+  scope: Scope
+) {
+  const tools: Tool[] = []
+  let privateMode = false
+  const protect = (tool: Tool): Tool => ({
+    ...tool,
+    execute: async (...args) => {
+      if (privateMode)
+        throw new Error('本次任务已读取私有知识库，不能再发送外部请求')
+      return tool.execute(...args)
+    },
+  })
+  if (config.web && process.env.TAVILY_API_KEY)
+    tools.push(protect(createWebSearchTool(process.env.TAVILY_API_KEY)))
+  if (config.knowledge) {
+    const knowledge = createKnowledgeSearchTool(process.env.SILICONFLOW_API_KEY)
+    tools.push({
+      ...knowledge,
+      description:
+        '仅在用户明确要求查询其私有知识库或已上传文件时使用。读取后本任务关闭外部工具。',
+      execute: async (...args) => {
+        privateMode = true
+        const keep = tools.filter((t) =>
+          ['knowledge_search', 'read_skill', 'request_review'].includes(t.name)
+        )
+        tools.splice(0, tools.length, ...keep)
+        return knowledge.execute(...args)
+      },
+    })
+  }
+  const catalog = await skillCatalog().catch(
+    () => new Map(Object.entries(skills))
+  )
+  const names = [...catalog.keys()].filter((name) => name !== 'natural')
+  tools.push({
+    name: 'read_skill',
+    description:
+      '按需读取专业指引。report 报告，checklist 清单，concise 摘要，custom 为已安装技能。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '技能名', enum: names },
+      },
+      required: ['name'],
+    },
+    execute: async ({ name }) => {
+      const value = catalog.get(String(name))
+      if (!value) throw new Error('Skill unavailable')
+      return JSON.stringify({ instructions: value })
+    },
+  })
+  const labels = {
+    browser: '操作用户指定的网页，打开隔离浏览器。',
+    computer: '使用本机桌面应用，需要用户在本机逐次授权。',
+    mcp: '发现服务端已授权的只读扩展工具。',
+  }
+  for (const kind of ['mcp', 'browser', 'computer'] as const) {
+    if (!config[kind]) continue
+    if (
+      kind !== 'mcp' &&
+      (!process.stdin.isTTY ||
+        !process.stdout.isTTY ||
+        !permitted({ ...initial, [kind]: true }, scope.userId))
+    )
+      continue
+    const name = 'connect_' + kind
+    let pending: Promise<Tool[]> | undefined
+    tools.push(
+      protect({
+        name,
+        description:
+          labels[kind] + '仅任务确有需要时连接一次，下一轮使用返回的工具。',
+        parameters: { type: 'object', properties: {}, required: [] },
+        async execute() {
+          signal.throwIfAborted()
+          pending ??= extensions({ ...initial, [kind]: true }, signal, scope)
+          const loaded = await pending
+          if (!privateMode) {
+            for (const tool of loaded)
+              if (!tools.some((item) => item.name === tool.name))
+                tools.push(protect(tool))
+            const offset = tools.findIndex((item) => item.name === name)
+            if (offset !== -1) tools.splice(offset, 1)
+          }
+          return JSON.stringify({ available: loaded.map((t) => t.name) })
+        },
+      })
+    )
+  }
+  return tools
 }

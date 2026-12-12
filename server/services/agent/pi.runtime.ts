@@ -28,27 +28,29 @@ export async function runPi(input: ChatRuntimeInput) {
   const results = new Map<string, Result>()
   let round = 0
   let turn: Round | undefined
-  const tools: AgentTool[] = input.allowedTools.map((tool) => ({
-    name: tool.name,
-    label: tool.name,
-    description: tool.description,
-    parameters: tool.parameters as AgentTool['parameters'],
-    async execute(id, args) {
-      input.cancelSignal?.throwIfAborted()
-      const result = await input.execute({
-        id,
-        type: 'function',
-        function: { name: tool.name, arguments: JSON.stringify(args) },
-      })
-      results.set(id, result)
-      return {
-        content: [{ type: 'text', text: result.content }],
-        details: result,
-        isError: !result.success,
-        terminate: round >= input.maxRounds,
-      }
-    },
-  }))
+  const adapt = (): AgentTool[] =>
+    input.allowedTools.map((tool) => ({
+      name: tool.name,
+      label: tool.name,
+      description: tool.description,
+      parameters: tool.parameters as AgentTool['parameters'],
+      async execute(id, args) {
+        input.cancelSignal?.throwIfAborted()
+        const result = await input.execute({
+          id,
+          type: 'function',
+          function: { name: tool.name, arguments: JSON.stringify(args) },
+        })
+        results.set(id, result)
+        return {
+          content: [{ type: 'text', text: result.content }],
+          details: result,
+          isError: !result.success,
+          terminate: round >= input.maxRounds,
+        }
+      },
+    }))
+  const tools = adapt()
   const last = input.contextMessages.at(-1)
   await runAgentLoop(
     [{ role: 'user', content: last?.content ?? '', timestamp: Date.now() }],
@@ -56,9 +58,16 @@ export async function runPi(input: ChatRuntimeInput) {
     {
       model,
       convertToLlm: (messages) => messages,
-      toolExecution: tools.some((t) => /^(browser_|cua_)/.test(t.name))
-        ? 'sequential'
-        : 'parallel',
+      prepareNextTurn: input.forcePi
+        ? ({ context }) => ({ context: { ...context, tools: adapt() } })
+        : undefined,
+      toolExecution:
+        input.forcePi &&
+        tools.some((t) =>
+          /^(browser_|cua_|connect_|knowledge_search)/.test(t.name)
+        )
+          ? 'sequential'
+          : 'parallel',
     },
     async (event) => {
       const update = lifecycle(event)

@@ -239,3 +239,56 @@ it('ends the live stream when the requester disconnects', async () => {
   expect(await res.text()).toBe('')
   expect(db.findMany).not.toHaveBeenCalled()
 })
+
+it('accepts only a goal and derives the available tools on the server', async () => {
+  vi.stubEnv('AGENT_LOCAL_USER_ID', 'someone-else')
+  vi.stubEnv('TAVILY_API_KEY', 'test')
+  db.create.mockResolvedValueOnce({ id: 's', jobs: [{ id: 'j' }] })
+  const res = await send({ type: 'start', goal: 'hello' })
+  expect(res.status).toBe(200)
+  expect(db.create.mock.calls[0][0].data.jobs.create.config).toMatchObject({
+    auto: true,
+    team: false,
+    autonomous: true,
+    web: true,
+    browser: false,
+    computer: false,
+  })
+})
+it('does not connect optional services until the model requests them', async () => {
+  vi.stubEnv('AGENT_MCP_URL', 'https://tools.example.org/mcp')
+  vi.stubEnv('AGENT_MCP_READ_TOOLS', 'lookup')
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+  const connect = vi
+    .spyOn(Client.prototype, 'connect')
+    .mockResolvedValue(undefined)
+  vi.spyOn(Client.prototype, 'close').mockResolvedValue(undefined)
+  vi.spyOn(Client.prototype, 'listTools').mockResolvedValue({
+    tools: [
+      {
+        name: 'lookup',
+        inputSchema: { type: 'object' },
+        annotations: { readOnlyHint: true },
+      },
+    ],
+  })
+  try {
+    await withTools(
+      { ...initial, autonomous: true, mcp: true },
+      new AbortController().signal,
+      'owner',
+      'j',
+      async (tools) => {
+        expect(connect).not.toHaveBeenCalled()
+        const skill = tools.find((t) => t.name === 'read_skill')!
+        expect(await skill.execute({ name: 'report' })).toContain('摘要')
+        expect(connect).not.toHaveBeenCalled()
+        await tools.find((t) => t.name === 'connect_mcp')!.execute({})
+        expect(tools.map((t) => t.name)).toContain('mcp_lookup')
+        expect(connect).toHaveBeenCalledTimes(1)
+      }
+    )
+  } finally {
+    vi.restoreAllMocks()
+  }
+})

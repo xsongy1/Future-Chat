@@ -351,3 +351,53 @@ it('旧内核取消单轮聊天时关闭流且不写入答案', async () => {
   expect(await drain(stream)).toEqual([])
   expect(h.persistMessage).not.toHaveBeenCalled()
 })
+
+it('refreshes the Pi tool set after discovery without starting a second agent', async () => {
+  const input = (name: string) =>
+    makeUpstreamStream([
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: name, function: { name, arguments: '{}' } },
+              ],
+            },
+          },
+        ],
+      },
+    ])
+  const parameters = { type: 'object' as const, properties: {}, required: [] }
+  const execute = vi.fn(async () => 'ok')
+  const tools: import('@/server/services/tools').Tool[] = [
+    {
+      name: 'connect_mcp',
+      description: 'discover',
+      parameters,
+      execute: async () => {
+        tools.splice(0, 1, {
+          name: 'mcp_lookup',
+          description: 'lookup',
+          parameters,
+          execute,
+        })
+        return 'ready'
+      },
+    },
+  ]
+  h.readerIndex = 0
+  h.readers = [
+    input('mcp_lookup'),
+    makeUpstreamStream([{ choices: [{ delta: { content: 'done' } }] }]),
+  ]
+  const done = vi.fn()
+  await drain(
+    createSSEStreamWithTools(input('connect_mcp'), {
+      ...makeContext(),
+      allowedTools: tools,
+      onAnswer: done,
+    })
+  )
+  expect(execute).toHaveBeenCalledTimes(1)
+  expect(done).toHaveBeenCalledWith('done')
+})
