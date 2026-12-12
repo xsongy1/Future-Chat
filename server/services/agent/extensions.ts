@@ -110,7 +110,8 @@ export async function withTools<T>(
   signal: AbortSignal,
   userId: string,
   jobId: string,
-  run: (tools: Tool[]) => Promise<T>
+  run: (tools: Tool[]) => Promise<T>,
+  notice?: (activity: string) => void
 ) {
   const cleanup: Array<() => Promise<void>> = []
   try {
@@ -118,6 +119,7 @@ export async function withTools<T>(
       await extensions(config, signal, {
         userId,
         jobId,
+        notice,
         cleanup: (fn) => cleanup.push(fn),
       })
     )

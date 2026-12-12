@@ -1,3 +1,4 @@
+import { failureMessage, track } from './progress'
 import { skillCatalog } from './skills'
 import { prisma } from '@/server/db/client'
 import {
@@ -13,6 +14,13 @@ import { createSSEStreamWithTools } from '../chat/stream.handler'
 import type { Tool } from '../tools'
 import type { AgentJob } from '@prisma/client'
 
+const reviewTool: Tool = {
+  name: 'request_review',
+  description: '对复杂任务安排独立复核和修订，最多一次。',
+  parameters: { type: 'object', properties: {}, required: [] },
+  execute: async () =>
+    JSON.stringify({ scheduled: true, next: '完成初稿，无需再次申请' }),
+}
 export function stages(team: boolean) {
   return team ? ['规划', '执行', '复核', '交付'] : ['执行']
 }
@@ -37,6 +45,11 @@ export function promptFor(
       content: [
         '你是' + config.role + '。当前职责：' + role,
         instructions[role],
+        ...(config.auto && !config.team && role === '执行'
+          ? [
+              '简单请求直接作答。复杂、多来源或需要独立核验的任务，请调用 request_review 一次，再完成初稿，后续由独立复核者检查。',
+            ]
+          : []),
         ...(role === '执行' && config.browser
           ? [
               '浏览器中先导航再读取结构，使用最近一次页面快照中的元素引用。遇到本机拒绝立即停止，不要重试。',
@@ -72,7 +85,8 @@ async function perform(
   key: string,
   messages: ReturnType<typeof promptFor>,
   tools: Tool[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  tracker: ReturnType<typeof track>
 ) {
   const model = getDefaultModel().id
   let output = ''
@@ -107,6 +121,7 @@ async function perform(
       output = value
     },
     onEvent: (event) => {
+      tracker.event(event)
       if (event.type === 'tool_start') names.push(event.name)
     },
   })
@@ -115,12 +130,16 @@ async function perform(
   if (!output.trim()) throw new Error('No output')
   return { output, tools: names }
 }
-export async function processNext(checkStale = true) {
+export async function processNext(checkStale = true, shutdown?: AbortSignal) {
   const stale = new Date(Date.now() - 120000)
   if (checkStale)
     await prisma.agentJob.updateMany({
       where: { status: 'running', updatedAt: { lt: stale } },
-      data: { status: 'interrupted', lease: null },
+      data: {
+        status: 'interrupted',
+        lease: null,
+        progress: { error: '执行进程失去连接，可从已保存步骤继续。' },
+      },
     })
   const job = await prisma.agentJob.findFirst({
     where: {
@@ -137,13 +156,18 @@ export async function processNext(checkStale = true) {
     !(
       await prisma.agentJob.updateMany({
         where: { id: job.id, status: 'queued' },
-        data: { status: 'running', lease },
+        data: {
+          status: 'running',
+          lease,
+          progress: { activity: '载入上下文' },
+        },
       })
     ).count
   )
     return false
   const controller = new AbortController()
   const signal = AbortSignal.any([
+    ...(shutdown ? [shutdown] : []),
     controller.signal,
     AbortSignal.timeout(900000),
   ])
@@ -200,41 +224,88 @@ export async function processNext(checkStale = true) {
       )
       .join('\n')
       .slice(-6000)
-    for (const role of roles.slice(steps.length)) {
+    const adaptive = config.auto && !config.team
+    if (adaptive && steps[0]?.tools.includes('request_review'))
+      roles.push('复核', '交付')
+    for (let index = steps.length; index < roles.length; index++) {
+      const role = roles[index]
+      const tracker = track(role, async (progress) => {
+        await prisma.agentJob.updateMany({ where, data: { progress } })
+      })
+      await tracker.flush()
+      const timer = setInterval(() => void tracker.flush(), 750)
+      let result: Omit<Step, 'role'>
+      try {
+        signal.throwIfAborted()
+        const run = (tools: Tool[]) =>
+          perform(
+            job,
+            job.session.userId,
+            key,
+            promptFor(
+              job.goal,
+              config,
+              role,
+              job.session.memory,
+              history,
+              steps,
+              skill
+            ),
+            adaptive && role === '执行' ? [...tools, reviewTool] : tools,
+            signal,
+            tracker
+          )
+        result =
+          role === '执行'
+            ? await withTools(
+                config,
+                signal,
+                job.session.userId,
+                job.id,
+                run,
+                tracker.notice
+              )
+            : await run([])
+      } finally {
+        clearInterval(timer)
+        await tracker.flush()
+      }
       signal.throwIfAborted()
-      const run = (tools: Tool[]) =>
-        perform(
-          job,
-          job.session.userId,
-          key,
-          promptFor(
-            job.goal,
-            config,
-            role,
-            job.session.memory,
-            history,
-            steps,
-            skill
-          ),
-          tools,
-          signal
-        )
-      const result =
-        role === '执行'
-          ? await withTools(config, signal, job.session.userId, job.id, run)
-          : await run([])
+      if (
+        adaptive &&
+        role === '执行' &&
+        result.tools.includes('request_review')
+      )
+        roles.push('复核', '交付')
       steps.push({ role, ...result })
-      if (!(await prisma.agentJob.updateMany({ where, data: { steps } })).count)
+      if (
+        !(
+          await prisma.agentJob.updateMany({
+            where,
+            data: { steps, progress: {} },
+          })
+        ).count
+      )
         return true
     }
     await prisma.agentJob.updateMany({
       where,
-      data: { status: 'done', lease: null },
+      data: { status: 'done', lease: null, progress: {} },
     })
   } catch (error) {
     const changed = await prisma.agentJob.updateMany({
       where,
-      data: { status: 'failed', lease: null },
+      data: {
+        status: shutdown?.aborted ? 'interrupted' : 'failed',
+        lease: null,
+        progress: {
+          error: shutdown?.aborted
+            ? 'Worker 已停止，请继续任务。'
+            : signal.reason?.name === 'TimeoutError'
+              ? '任务超过 15 分钟，请分解目标后重试。'
+              : failureMessage(error),
+        },
+      },
     })
     if (changed.count)
       console.warn(

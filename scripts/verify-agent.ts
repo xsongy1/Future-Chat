@@ -20,11 +20,15 @@ async function main() {
     await prisma.$executeRawUnsafe(
       'CREATE TABLE "User" (id TEXT PRIMARY KEY,"apiKey" TEXT)'
     )
-    for (const sql of readFileSync(
-      'prisma/migrations/20261212050000_agent_workspace/migration.sql',
-      'utf8'
-    ).split(';'))
-      if (sql.trim()) await prisma.$executeRawUnsafe(sql)
+    for (const migration of [
+      '20261212050000_agent_workspace',
+      '20261212080000_agent_progress',
+    ])
+      for (const sql of readFileSync(
+        'prisma/migrations/' + migration + '/migration.sql',
+        'utf8'
+      ).split(';'))
+        if (sql.trim()) await prisma.$executeRawUnsafe(sql)
     await prisma.$executeRawUnsafe(`INSERT INTO "User" (id) VALUES ('a'),('b')`)
     const session = await prisma.agentSession.create({
       data: { userId: 'a', title: 'Demo', memory: 'brief' },
@@ -33,7 +37,7 @@ async function main() {
       data: {
         sessionId: session.id,
         goal: 'List two colors. Respond in five words or fewer.',
-        config: initial,
+        config: { ...initial, auto: false, team: true },
       },
     })
     assert.equal(
@@ -41,6 +45,13 @@ async function main() {
         .length,
       0
     )
+    const { registerWorker, workerState } =
+      await import('../server/services/agent/health')
+    assert.equal((await workerState()).online, false)
+    await registerWorker('test-worker')
+    assert.equal((await workerState()).online, true)
+    await prisma.agentWorker.updateMany({ data: { lastSeen: new Date(0) } })
+    assert.equal((await workerState()).online, false)
     let calls = 0
     if (!process.argv.includes('--live')) {
       process.env.SILICONFLOW_API_KEY = 'test'
@@ -87,6 +98,45 @@ async function main() {
       data: { status: 'cancelled' },
     })
     assert.equal(await processNext(), false)
+    for (const review of [false, true]) {
+      const task = await prisma.agentJob.create({
+        data: { sessionId: session.id, goal: 'new goal', config: initial },
+      })
+      let count = 0
+      global.fetch = async (_, init) => {
+        count++
+        const input = JSON.parse(String(init?.body))
+        assert(JSON.parse(input.messages[1].content).memory === 'brief')
+        const delta =
+          review && count === 1
+            ? {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'request1',
+                    function: { name: 'request_review', arguments: '{}' },
+                  },
+                ],
+              }
+            : { content: 'new result' }
+        return new Response(
+          'data: ' +
+            JSON.stringify({ choices: [{ delta }] }) +
+            '\n\ndata: [DONE]\n\n'
+        )
+      }
+      await processNext()
+      const completed = await prisma.agentJob.findUniqueOrThrow({
+        where: { id: task.id },
+      })
+      assert.equal(completed.status, 'done')
+      assert.equal(count, review ? 4 : 1)
+      assert.deepEqual(
+        (completed.steps as { role: string }[]).map((x) => x.role),
+        review ? ['执行', '复核', '交付'] : ['执行']
+      )
+    }
+    console.log('worker heartbeat, direct response and adaptive review passed')
     await prisma.agentJob.update({
       where: { id: job.id },
       data: { status: 'queued', steps: [] },

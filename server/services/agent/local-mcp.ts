@@ -22,6 +22,7 @@ const browser = new Set([
 ])
 const desktop = new Set(['cua_get_api_reference', 'cua_run_code', 'cua_reset'])
 export type Scope = {
+  notice?: (activity: string) => void
   userId: string
   jobId: string
   cleanup: (fn: () => Promise<void>) => void
@@ -116,6 +117,7 @@ export async function localTools(
     const [key, field] = fields[0]
     if (field.type !== 'string' || !('enum' in field))
       return { action: 'decline' }
+    scope.notice?.('等待本机终端批准应用访问')
     const once = field.enum?.find((v) =>
       /^(allow for this session|allow[_-]?session|session|allow[_-]?once)$/i.test(
         v
@@ -166,11 +168,14 @@ export async function localTools(
           if (url.username || url.password || !origins().includes(url.origin))
             throw new Error('Origin not approved')
         }
+        if (t.name !== 'cua_get_api_reference')
+          scope.notice?.('等待本机终端授权 · ' + t.name)
         if (
           t.name !== 'cua_get_api_reference' &&
           !(await confirmOnce(scope.jobId, t.name, input, active))
         )
           throw new Error('本机未授权')
+        scope.notice?.('执行本机操作 · ' + t.name)
         const response = await client.callTool(
           { name: t.name, arguments: input },
           undefined,

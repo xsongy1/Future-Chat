@@ -318,10 +318,17 @@ model AgentJob {
  goal String
  config Json
  steps Json @default("[]")
+ progress Json @default("{}")
  status String @default("queued")
  lease String?
  updatedAt DateTime @updatedAt
  createdAt DateTime @default(now())
  @@index([sessionId,createdAt])
  @@index([status,updatedAt])
+}
+
+model AgentWorker {
+ id String @id
+ lastSeen DateTime @default(now())
+ interactive Boolean
 }

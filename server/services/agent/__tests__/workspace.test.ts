@@ -1,3 +1,6 @@
+import { workerState } from '../health'
+import { track, failureMessage } from '../progress'
+import { GET as live } from '@/app/api/agents/live/route'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { initial, configSchema } from '@/shared/agents'
 import { mcpConfig, extensions, withTools } from '../extensions'
@@ -9,6 +12,9 @@ const db = vi.hoisted(() => ({
   findFirst: vi.fn(),
   updateMany: vi.fn(async () => ({ count: 0 })),
   create: vi.fn(),
+}))
+vi.mock('../health', () => ({
+  workerState: vi.fn(async () => ({ online: true, interactive: true })),
 }))
 vi.mock('@/server/auth/utils', () => ({
   getCurrentUserId: async () => 'owner',
@@ -65,7 +71,7 @@ describe('workspace permissions', () => {
         session: { userId: 'owner' },
         id: { in: ['a', 'b'] },
       },
-      select: { id: true, status: true, steps: true },
+      select: { id: true, status: true, steps: true, progress: true },
     })
     expect(db.findFirst).not.toHaveBeenCalled()
   })
@@ -178,4 +184,58 @@ it('reuses a single MCP connection and releases it even if the task fails', asyn
   } finally {
     vi.restoreAllMocks()
   }
+})
+
+it('rejects enqueue when the worker is offline', async () => {
+  vi.mocked(workerState).mockResolvedValueOnce({
+    online: false,
+    interactive: false,
+  })
+  expect(
+    (await send({ type: 'start', goal: 'hello', config: initial })).status
+  ).toBe(503)
+  expect(db.create).not.toHaveBeenCalled()
+})
+it('streams the final state only for jobs owned by the user', async () => {
+  const row = {
+    id: 'j',
+    status: 'done',
+    updatedAt: new Date(),
+    progress: {},
+    steps: [],
+  }
+  db.findMany.mockResolvedValueOnce([row]).mockResolvedValueOnce([row])
+  const res = await live(
+    new Request('http://localhost/api/agents/live?sessionId=s&job=j')
+  )
+  expect(await res.text()).toContain('"status":"done"')
+  for (const [request] of db.findMany.mock.calls)
+    expect(request.where.session).toEqual({ userId: 'owner' })
+})
+it('batches preview writes, omits reasoning and sanitizes model errors', async () => {
+  const save = vi.fn(async (_progress: unknown) => {})
+  const tracker = track('执行', save)
+  tracker.event({ type: 'thinking_delta', content: 'sensitive' })
+  tracker.event({ type: 'text_delta', content: 'hello' })
+  tracker.event({ type: 'text_delta', content: ' world' })
+  await tracker.flush()
+  await tracker.flush()
+  expect(save).toHaveBeenCalledTimes(1)
+  expect(save.mock.calls[0][0]).toMatchObject({ preview: 'hello world' })
+  expect(JSON.stringify(save.mock.calls)).not.toContain('sensitive')
+  expect(
+    failureMessage(new Error('SiliconFlow API error: 401 secret'))
+  ).not.toContain('secret')
+})
+
+it('ends the live stream when the requester disconnects', async () => {
+  const abort = new AbortController()
+  abort.abort()
+  const res = await live(
+    new Request('http://localhost/api/agents/live?sessionId=s&job=j', {
+      signal: abort.signal,
+    })
+  )
+  expect(await res.text()).toBe('')
+  expect(db.findMany).not.toHaveBeenCalled()
 })

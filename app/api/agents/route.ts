@@ -1,3 +1,4 @@
+import { workerState } from '@/server/services/agent/health'
 import { capabilities, permitted } from '@/server/services/agent/local-policy'
 import { skillCatalog } from '@/server/services/agent/skills'
 import { getCurrentUserId } from '@/server/auth/utils'
@@ -35,11 +36,13 @@ export async function GET(req: Request) {
   const sessionId = params.get('sessionId')
   const active = params.getAll('job')
   const headers = { 'Cache-Control': 'private, no-store' }
+  if (params.has('health'))
+    return Response.json(await workerState(), { headers })
   if (active.length) {
     if (!sessionId || active.length > 20) return fail(400)
     const updates = await prisma.agentJob.findMany({
       where: { sessionId, session: { userId }, id: { in: active } },
-      select: { id: true, status: true, steps: true },
+      select: { id: true, status: true, steps: true, progress: true },
     })
     return Response.json({ updates }, { headers })
   }
@@ -65,6 +68,7 @@ export async function GET(req: Request) {
                 status: true,
                 goal: true,
                 steps: true,
+                progress: true,
                 config: true,
               },
             },
@@ -76,6 +80,7 @@ export async function GET(req: Request) {
     {
       sessions,
       session,
+      worker: await workerState(),
       local: capabilities(userId),
       customSkills: [...(await skillCatalog()).keys()].filter((k) =>
         k.startsWith('custom:')
@@ -95,6 +100,22 @@ export async function POST(req: Request) {
   const a = parsed.data
   if (a.type === 'start') {
     if (!permitted(a.config, userId)) return fail(403)
+    const worker = await workerState()
+    if (!worker.online)
+      return Response.json(
+        { error: 'Worker 离线，任务尚未提交。请启动 pnpm agent:worker。' },
+        { status: 503 }
+      )
+    if ((a.config.browser || a.config.computer) && !worker.interactive)
+      return Response.json(
+        { error: '本机操作需要交互式 Worker 终端。' },
+        { status: 409 }
+      )
+    if (
+      a.config.mcp &&
+      !(process.env.AGENT_MCP_URL && process.env.AGENT_MCP_READ_TOOLS)
+    )
+      return fail(400)
     if (!(await skillCatalog()).has(a.config.skill)) return fail(400)
     if (!a.sessionId) {
       const session = await prisma.agentSession.create({
@@ -138,6 +159,11 @@ export async function POST(req: Request) {
       ? Response.json({})
       : fail(409)
   const cancel = a.type === 'cancel'
+  if (!cancel && !(await workerState()).online)
+    return Response.json(
+      { error: 'Worker 离线，请启动后再继续。' },
+      { status: 503 }
+    )
   const change = await prisma.agentJob.updateMany({
     where: {
       id: a.id,
@@ -148,7 +174,11 @@ export async function POST(req: Request) {
           : ['failed', 'cancelled', 'interrupted'],
       },
     },
-    data: { status: cancel ? 'cancelled' : 'queued', lease: null },
+    data: {
+      status: cancel ? 'cancelled' : 'queued',
+      lease: null,
+      progress: {},
+    },
   })
   return change.count ? Response.json({}) : fail(409)
 }
